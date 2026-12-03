@@ -7,47 +7,132 @@
  * 2. Customize the settings below
  * 3. config.php is in .gitignore and will not be committed
  *
- * Tag schema:
- *   'code'     — short calendar display code; first segment (before first '-') is the action
- *                and must match one of the actions listed in 'slots' below.
- *   'name'     — full description shown in statistics and ICS event body
- *   'period'   — minimum days between appearances (e.g. 3 = at most once every 3 days)
- *   'priority' — optional tiebreaker (1–5, default 3) used when multiple tags are eligible
- *                for the same slot on the same day. Does NOT affect frequency.
+ * SCHEMA
  *
- * Capacity rule: for each slot, sum(1/period) across all eligible tags should stay ≤ 1.0
- * Run the scheduler and check "АНАЛИЗ ЁМКОСТИ СЛОТОВ" to detect overloaded slots.
+ * 'slots' — the time slots of the day:
+ *   'actions' — required, the action prefixes allowed in the slot
+ *   'days'    — optional, when the slot exists (default: every day)
+ *   'time'    — optional, when the action happens (default: the whole day)
+ *
+ * 'actions' — the actions and their tags:
+ *   ['EDU' => ['tags' => [ ['code' => ..., 'period' => ..., 'priority' => ...], ... ]]]
+ *
+ * Tag properties:
+ *   'code'                   — the code of the tag; the first segment is the action
+ *   'period'                 — minimum days between two appearances (mutually
+ *                              exclusive with 'recurrence')
+ *   'recurrence'             — calendar recurrence ('3 months', '6 weeks', '2 years')
+ *   'last'                   — the anchor of a recurrence; used ONLY when the
+ *                              state has no last occurrence for the tag
+ *   'priority'               — tiebreaker (1..5, default 3)
+ *   'allowSameDayRepetition' — default false: the tag does not take two slots
+ *                              on the same day
+ *   'onMiss'                 — 'skip' (default) or 'shift': what to do when the
+ *                              tag lost its slot to a higher priority tag
+ *
+ * DAYS RULES
+ *   'daily' | 'weekdays' | 'weekends' | 'Mon,Wed,Fri'
+ *   ['daily'   => true]
+ *   ['weekday' => ['Mon','Пн',1..7]]
+ *   ['monthday' => [5, 20]]                       (5 and 20 of every month)
+ *   ['nth'     => ['nth' => 1, 'weekday' => ['Sat','Sun'], 'in' => 'month']]
+ *   ['every'   => ['every' => 2, 'unit' => 'weeks', 'from' => ['weekday' => ['Tue']]]]
+ *   ['dates'   => ['2026-12-01']]
+ *   ['except'  => <rule>]
+ *   ['dynamic' => fn(DateTimeInterface $d) => true|false|null|['A','V']]
+ *   ['dynamic' => ['cmd' => 'php bin/slots.php --slot=Дорога {date}']]
+ *
+ *   A rule allows the slot, 'except' forbids it, a dynamic rule that returns
+ *   false (exit code 1) forbids it and one that returns null (exit code 2)
+ *   says nothing.
  */
+
+require_once __DIR__ . '/../src/ObsidianCalendar.php';
+
+// The calendar of the Obsidian vault — used by the dynamic slots.
+$calendar = 'O:/obsidian/notes/@Calendar/calendar.md';
 
 return [
     /**
-     * Time slots and their allowed action prefixes.
-     * The action prefix is the first segment of a tag's 'code' (e.g. 'EDU', 'A', 'V').
+     * Time slots.
      */
     'slots' => [
-        'Утро'     => ['EDU', 'R'],
-        'Завтрак'  => ['V', 'A'],
-        'Дорога'   => ['V', 'A'],
-        'Прогулка' => ['A'],
-        'Ужин'     => ['V', 'A'],
-        'Вечер'    => ['V', 'R', 'A'],
+        'Утро' => [
+            'actions' => ['EDU', 'R'],
+            'days'    => 'daily',
+            'time'    => '08:00-09:30',
+        ],
+        'Завтрак' => [
+            'actions' => ['V', 'A'],
+            'days'    => 'daily',
+            'time'    => '09:30-10:00',
+        ],
+        'Дорога' => [
+            'actions' => ['V', 'A'],
+            // The slot exists on the days the calendar mentions a trip.
+            'days'    => [['dynamic' => ObsidianCalendar::matcher($calendar, ['Дорога в офис', 'Дорога домой', 'Дорога к'])]],
+            'time'    => ['10:00-12:00', '20:00-21:00'],
+        ],
+        'Вечер' => [
+            'actions' => ['V', 'R', 'A'],
+            'days'    => 'daily',
+            'time'    => '21:00-23:00',
+        ],
     ],
 
     /**
-     * Allow the same tag to appear in more than one slot on a single day.
+     * Actions and their tags.
      */
-    'allowSameDayRepetition' => true,
+    'actions' => [
+        ['EDU' => ['tags' => [
+            ['code' => 'EDU-BOOK-AI', 'period' => 6, 'priority' => 5],
+            ['code' => 'EDU-BOOK-cn', 'period' => 4, 'priority' => 3],
+        ]]],
+        ['A' => ['tags' => [
+            ['code' => 'A-PODCASTS', 'period' => 2, 'priority' => 4],
+        ]]],
+        ['V' => ['tags' => [
+            ['code' => 'V-Movie-KP', 'period' => 5, 'priority' => 5],
+        ]]],
+        // A rare event: it happens every three months, the anchor is the last
+        // time it happened (the state remembers it, 'last' is only a fallback).
+        ['EVT' => ['tags' => [
+            ['code' => 'EVT-TRIP', 'recurrence' => '3 months', 'last' => '2026-08-14',
+             'priority' => 5, 'onMiss' => 'shift'],
+        ]]],
+    ],
 
     /**
-     * Tags. Add, remove, or tune 'period' to balance slot capacity.
-     * Tip: start with few tags per slot, then add more while watching capacity %.
+     * Paths of the external data.
      */
-    'tags' => [
-        ['code' => 'EDU-TECH-YT', 'name' => 'Technical video course', 'period' => 2, 'priority' => 5],
-        ['code' => 'A-PODCASTS',  'name' => 'Podcasts',               'period' => 2, 'priority' => 5],
-        ['code' => 'A-NEWS-YT',   'name' => 'News (audio)',           'period' => 3, 'priority' => 4],
-        ['code' => 'R-TECH-BOOK', 'name' => 'Technical book',         'period' => 3, 'priority' => 4],
-        ['code' => 'R-FIC-BOOK',  'name' => 'Fiction book',           'period' => 4, 'priority' => 3],
-        ['code' => 'V-YT-RL',     'name' => 'Watch Later videos',     'period' => 5, 'priority' => 2],
+    'paths' => [
+        'calendar' => $calendar,
     ],
+
+    /**
+     * Where the state files live.
+     */
+    'state' => [
+        'schedule' => 'state/schedule.json',
+        'history'  => 'state/history.json',
+    ],
+
+    /**
+     * How the history is used:
+     *   lookbackDays — the window of the previous period that is taken into account
+     *   keepDays     — how long the planned days are kept
+     *   strategies   — balancePeriods | boostPriority | none
+     */
+    'history' => [
+        'lookbackDays' => 30,
+        'keepDays'     => 180,
+        'strategies'   => ['balancePeriods'],
+    ],
+
+    'timezone' => 'Europe/Moscow',
+
+    /**
+     * The reference date for the anchors of the rules; null means today.
+     */
+    'anchor' => null,
 ];

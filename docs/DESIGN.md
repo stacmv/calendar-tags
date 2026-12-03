@@ -1,65 +1,145 @@
 # calendar-tags — Design Document
 
-Архитектура, ключевые детали реализации, ограничения и будущие расширения. Вынесено из CLAUDE.md.
+Архитектура, ключевые детали реализации, ограничения и будущие расширения.
 
 ## Architecture
 
-**Core Algorithm** (scheduler.php:207-262):
-The hybrid priority-based scheduling algorithm works as follows:
-1. For each day, sort time slots by number of allowed actions (ascending) - slots with fewer choices get priority
-2. For each slot, shuffle allowed actions randomly for variety
-3. For each action, filter available tags by: (a) action matches, (b) minimum interval has passed since last use
-4. Sort available tags by priority (descending), then by days since last use (descending), then randomly
-5. Select the first available tag that hasn't been used today (if allowSameDayRepetition is false)
-6. Update lastUsed tracking and record first appearance date
+### Layers
 
-**Key Principles**:
-- **Slot prioritization**: Restrictive slots (e.g., Прогулка with only Audio) process first to claim scarce tags
-- **Priority-first**: Higher priority tags scheduled before lower when both available
-- **Interval respect**: No tag appears before its minimum period has elapsed
-- **Randomization**: Action order and equal-priority ties randomized for variety
-- **Fairness**: Lower priority tags fill gaps when high-priority tags unavailable
-- **Anti-repetition**: Configurable same-day repetition prevention
+```
+config/config.php ──► Config ──► SlotSpec / TagSpec ──► Scheduler ──► ScheduleFile ──► ICS / dashboard
+                          │              │                  ▲
+                          │              └── SlotDays ─────┘  (правила дней, якоря, динамика)
+                          │              └── SlotTime        (окна времени — только отображение)
+                          └── History ──► HistoryStrategy    (стратегии балансировки)
+```
 
-**Class Structure**:
-- `CalendarTagScheduler` - Main class with full PHPDoc documentation
-- Properties: `$tags`, `$slots`, `$priorityToPeriod`, `$schedule`, `$lastUsed`, `$tagFirstDates`, `$allowSameDayRepetition`
-- Public methods: `__construct()`, `generateSchedule()`, `getScheduleTable()`, `getScheduleTableFormatted()`, `getTagSummary()`, `getTagSummaryFormatted()`, `generateICS()`, `getStatistics()`, `printStatistics()`, `setPriorityToPeriod()`
-- Private methods: `initializeTags()`, `generateCode()`, `getAvailableTags()`, `selectBestTag()`, `createRecurringEvent()`, `getStringLength()`
+- **Config** — читает `config/config.php`, нормализует и проверяет. Ошибки конфигурации — исключение
+  (`RuntimeException`), CLI печатает сообщение и возвращает код 1.
+- **SlotDays** — движок правил дней. Правило: массив с одним ключом. Каждое правило либо **разрешает**
+  слот (allow), либо **запрещает** (disallow), либо **высказывается** (abstain).
+- **Scheduler** — распределяет теги по слотам дня, размещает теги с `recurrence`, обрабатывает `onMiss`.
+- **History** — state-файл: что запланировано, что выполнено, последнее использование тегов, якоря.
+- **StrategyPipeline** — применяет стратегии к тегам перед генерацией.
 
-**ICS Generation** (scheduler.php:539-605):
-- Creates ONE recurring event per tag (not individual events per occurrence)
-- Uses RRULE (recurrence rule) with `FREQ=DAILY;INTERVAL=N`
-- All-day events (`DTSTART;VALUE=DATE`)
-- RFC 5545 compliant for compatibility with Google Calendar, Outlook, Apple Calendar
-- Event starts on first scheduled appearance date
+### Algorithm of a day (Scheduler::assignDay)
+
+1. **Слоты дня** — для каждого слота `SlotDays::evaluate($date)`:
+   - `false` — слота в этот день нет;
+   - `true` — слот есть, действия по умолчанию;
+   - `array` — слот есть, но с другими действиями (динамическое правило может сузить набор).
+2. **Кандидаты** — обычные теги (истёк `period` от последнего использования) и теги с `recurrence`,
+   чей срок попадает в дату.
+3. **Заполнение** — слоты обрабатываются от самого ограниченного к самому свободному (по числу
+   разрешённых действий); внутри слота действия перемешиваются, тег выбирается по
+   (priority ↓, дней с прошлого использования ↓, случайно).
+   `allowSameDayRepetition = false` (по умолчанию) — тег не занимает два слота в один день.
+4. **Теги с `recurrence`, проигравшие слот** — обрабатываются по `onMiss`:
+   - `skip` (по умолчанию) — пропустить и забыть; тег **не считается использованным**;
+   - `shift` — искать ближайший свободный слот в окне сдвига (§ «Сдвиг»), затем — повысить приоритет
+     и пересобрать день; если места нет — **исключение** (правится конфиг или код).
+
+### Day rules (SlotDays)
+
+| Правило | Смысл |
+|---|---|
+| `['daily' => true]` | каждый день |
+| `['weekday' => ['Mon','Пн',1..7]]` | дни недели; `Mon-Fri` — диапазон |
+| `['monthday' => [5,20]]` | числа месяца; `-1` — последний день |
+| `['nth' => ['nth'=>1,'weekday'=>['Сб','Вс'],'in'=>'month']]` | n-я подходящая дата месяца/года |
+| `['every' => ['every'=>2,'unit'=>'weeks','from'=><rule>]]` | базовое правило + интервал от якоря |
+| `['dates' => ['2026-12-01']]` | конкретные даты; `['from'=>..,'to'=>..]` — диапазон |
+| `['except' => <rule>]` | вычитание (запрет) |
+| `['dynamic' => callable\|['cmd'=>..]]` | решение в рантайме |
+
+Шорткаты: `'daily'`, `'weekdays'`, `'weekends'`, `'Mon,Wed,Fri'`.
+
+**Семантика.** Положительные правила — allow; `except` — disallow; динамика: `true`/exit 0 — allow,
+`false`/exit 1 — disallow, `null`/exit 2 — abstain. Итог: disallow побеждает; иначе allow → слот есть;
+иначе слота нет.
+
+**Якоря.** Правило задаёт последовательность дней; якорь правила `every` — первый день последовательности
+базового правила, не раньше опорной даты (`config['anchor']`, иначе сегодня). Разрешённый якорь
+сохраняется в state (`ruleAnchors`, ключ — хэш правила) и переиспользуется: иначе «каждые две недели»
+плавали бы от запуска к запуску. Месяцы и годы считаются календарно.
+
+**Динамика и Obsidian.** `ObsidianCalendar::matcher($file, [...])` — callable, который ищет подстроки в
+секциях дня файла `calendar.md` (заголовки `### Пн 30.11 — …`; год — из якорей `### 2026-12`, без якорей —
+текущий). Внешняя команда: `['cmd' => 'php bin/slots.php --slot=Дорога {date}']`; код 0/1/2 — allow/
+disallow/abstain; имя слота передаётся через переменную окружения `CALENDAR_TAGS_SLOT` (кириллица в
+аргументах командной строки на Windows портится), глубина рекурсии — `CALENDAR_TAGS_DEPTH`.
+
+### Shift (PeriodMath + ShiftPlanner)
+
+`PeriodMath::effectivePeriodDays()` — длина периода: у тега с `period` — сам период, у тега с
+`recurrence` — точное число дней между соседними сроками (иначе номинальная оценка). Это единственное
+место, где считается «период»: заменить алгоритм сдвига = поправить одну функцию.
+
+`ShiftPlanner::range()` — окно сдвига: ± половины периода вокруг срока, но не раньше сегодня;
+для тегов с `recurrence` — только вперёд; обрезается по границам сгенерированного окна.
+
+### History and strategies
+
+`state/history.json`:
+
+```json
+{ "planned": {"2026-11-05": {"Утро": "EDU-BOOK-AI"}},
+  "done":    {},
+  "tags":    {"EDU-BOOK-AI": {"lastPlanned": "2026-11-30", "lastDone": null, "uses": 12}},
+  "anchors": {"EVT-TRIP": "2026-11-14"},
+  "ruleAnchors": {"every:<sha1>": "2026-12-08"} }
+```
+
+- `planned` — «попал в расписание» (пишется после подтверждения), `done` — «выполнено» (механизм
+  отметки — следующие версии).
+- Тег, не попавший в расписание, **не считается использованным**.
+- Якоря (`anchors`) не вычищаются по `lookbackDays`: событие может ждать месяцами.
+- `planned` чистится по `keepDays` (180 дней).
+
+Стратегии (`history.strategies`) применяются к тегам перед генерацией:
+
+| Стратегия | Что делает |
+|---|---|
+| `balancePeriods` (по умолчанию) | `period' = max(1, round(period · clamp(факт/ожидание, 0.5…2)))`; у переизбыточных — период длиннее, у недоиспользованных — короче (короткий период не трогаем, если действие перенасыщено: мест всё равно не хватит) |
+| `boostPriority` | периоды не трогает — поднимает приоритет недоиспользованных тегов |
+| `none` | ничего не меняет |
+
+### Formats
+
+- **Свой формат** (`state/schedule.json`) — основной артефакт, его читает виджет dashboard:
+  ```json
+  {"format": "calendar-tags/schedule", "version": 1, "generatedAt": "...", "timezone": "Europe/Moscow",
+   "period": {"start": "...", "end": "...", "days": 30},
+   "days": {"2026-12-03": [["Утро", "EDU", "EDU-BOOK-AI", ["08:00-09:30"]]]}}
+  ```
+  Кортеж — `[slot, action, tag, time]`; `time` — массив диапазонов (пустой массив = весь день);
+  в дне только те слоты, которые в этот день существуют.
+- **ICS** — производный артефакт, **всегда all-day** (`DTSTART;VALUE=DATE` + `DTEND`), время слота в
+  него не попадает; экспорт по диапазону: `php scheduler.php ics --from=… --to=…`.
 
 ## Important Implementation Details
 
-**Tag Code Generation** (scheduler.php:190-198): Filters empty components when building tag codes. Empty TYPE or CHANNEL fields are acceptable (e.g., `A-MUS` for music listening).
-
-**Best Tag Selection Logic** (scheduler.php:298-316): Sorts by priority first, then by days since last use, then randomly for equal cases. This prevents bias and adds variety.
-
-**ICS Date Format**: Events use `VALUE=DATE` format (YYYYMMDD) without time component to create all-day events that don't trigger time-specific notifications.
-
-**First Appearance Tracking** (scheduler.php:247-249): The `$tagFirstDates` array records when each tag first appears in the schedule, used as the DTSTART for recurring ICS events.
-
-**UTF-8 Support** (scheduler.php:11-25): Custom polyfills for `mb_strlen` and `mb_strwidth` ensure proper Cyrillic text handling on systems without mbstring extension.
+- **Слот → действие → тег**: у тега нет своего слота; слот разрешает действия, действие — теги.
+- **Первый сегмент кода тега** должен совпадать с действием (проверяется при загрузке конфига).
+- **Имя тега** не хранится: идентичность — код.
+- **Пересечение окон**: последнее использование тега берётся только из дней **до** начала нового окна
+  (`History::lastUsedBefore`), иначе план предыдущего окна «замораживал» бы новый.
+- **Генерация детерминирована seed'ом** (`--seed=N`): `mt_srand`/`srand` перед генерацией.
+- **UTF-8**: полифиллы `mb_strlen`/`mb_strwidth` (без mbstring), ширины таблиц считаются по знакам.
 
 ## Known Limitations
 
-- No completion tracking (system doesn't know if content was actually consumed)
-- Static priority (cannot adjust dynamically based on external factors)
-- First-day overload (all tags potentially assigned on day 1)
-- Manual tag definition required (no auto-import from platforms)
-- Tags with identical periods may synchronize and perpetually compete
-- Empty days occur when all tags recently used (interval constraints)
+- Нет отметки выполнения: `done` в истории пуст, механизм — следующие версии.
+- Разовые события (поездки и т.п.) системой не учитываются — только повторяющиеся.
+- Переизбыток слотов: часть тегов не попадает в расписание (видно в анализе ёмкости).
+- Дни вне сгенерированного окна не планируются: сдвиг ограничен окном.
+- Якоря `every` фиксируются при первом разрешении и живут в state — смена опорной даты их не меняет
+  (нужно удалить запись из `ruleAnchors`).
 
 ## Future Extension Points
 
-See docs/prd.md sections 6.1-6.3 for planned enhancements including:
-- Special rules engine (day-of-week restrictions, date exclusions, mandatory tags)
-- Audit events (periodic review reminders)
-- Enhanced ICS features (alarms, color coding, timezone support)
-- Web interface for visual editing
-- API integrations with content platforms
+- Виджет dashboard для своего формата расписания (отдельная задача).
+- Отметка выполнения (`planned` → `done`) — интерфейс истории уже различает их.
+- Генерация нескольких вариантов расписания по разным стратегиям с выбором пользователем
+  (`StrategyPipeline` уже параметризован набором стратегий).
+- Правила «обязательные теги» и исключения дат.

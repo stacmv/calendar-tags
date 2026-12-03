@@ -4,82 +4,88 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Calendar Tag Scheduler is a PHP-based information consumption management system that distributes content sources (YouTube playlists, podcasts, books, RSS feeds, Telegram channels, etc.) across daily time slots using a priority-based hybrid scheduling algorithm. It generates both visual schedules (Markdown/ASCII tables) and importable recurring calendar events (ICS format).
+Calendar Tag Scheduler is a PHP-based information consumption management system that distributes content sources (YouTube playlists, podcasts, books, RSS feeds, Telegram channels, etc.) across daily time slots using a priority-based hybrid scheduling algorithm. It generates a visual schedule (ASCII table), a native schedule file (JSON) and, on demand, an importable calendar file (ICS format, all-day events).
 
 ## File Structure
 
 ```
 calendar-tags/
+├── Makefile                 # make help / up / generate / show / ics / history / slots / lint
+├── scheduler.php            # CLI entry point (up, generate, show, ics, history, slots)
+├── src/                     # the classes
+│   ├── Config.php           # loading, normalization and validation of the config
+│   ├── SlotSpec.php         # slot: actions, days, time
+│   ├── TagSpec.php          # tag: period | recurrence, priority, onMiss
+│   ├── SlotDays.php         # the rule engine of the days (daily/weekday/monthday/nth/every/dates/except/dynamic)
+│   ├── SlotTime.php         # time windows of a slot ('10:00-12:00, 20:00-21:00' or the whole day)
+│   ├── Recurrence.php       # calendar recurrence ('3 months', '6 weeks', '2 years')
+│   ├── Scheduler.php        # the scheduling algorithm
+│   ├── PeriodMath.php       # the length of a period — the single place to change the shift math
+│   ├── ShiftPlanner.php     # the shift window of a tag that lost its slot
+│   ├── History.php          # the state file (planned/done/tags/anchors/ruleAnchors)
+│   ├── HistoryContext.php   # the window of the previous period
+│   ├── HistoryStrategy.php  # the strategy interface
+│   ├── BalancePeriodsStrategy.php / BoostPriorityStrategy.php / NoStrategy.php
+│   ├── StrategyPipeline.php # applies the strategies to the tags
+│   ├── ScheduleFile.php     # the native schedule format (JSON)
+│   ├── IcsWriter.php        # the all-day ICS export
+│   ├── ObsidianCalendar.php # scanner of the calendar.md of the Obsidian vault
+│   ├── Output.php           # tables, statistics, capacity analysis
+│   └── AnchorStore.php      # persistence of the resolved rule anchors
+├── bin/slots.php            # probe of the slot presence (for the 'dynamic' rules)
 ├── config/
-│   ├── config.php          # Personal configuration (gitignored)
-│   ├── config.example.php  # Configuration template
-│   └── README.md          # Config documentation
-├── scheduler.php          # Main application
-├── calendar_tags.ics      # Generated ICS file (gitignored)
-├── CLAUDE.md             # This file
-└── .gitignore            # Git ignore rules
+│   ├── config.php           # personal configuration (gitignored)
+│   ├── config.example.php   # configuration template
+│   └── README.md            # configuration documentation
+├── state/                   # generated: schedule.json + history.json (gitignored)
+├── docs/DESIGN.md           # architecture and implementation details
+└── CLAUDE.md
 ```
 
-**Main file structure:**
-1. **Polyfills** - mb_string compatibility functions for UTF-8 support
-2. **Configuration Loading** - Loads settings from config/config.php
-3. **Class Definition** - CalendarTagScheduler class with full PHPDoc documentation
-4. **Usage Example** - Instantiation and execution code
+## Configuration
 
-## Key Concepts
+The configuration is a PHP file that returns an array:
 
-**Tag Structure**: `{ACTION}-{TYPE}-{CHANNEL}`
-- ACTION: Activity type (EDU = Study, R = Read, A = Listen, V = View/Watch)
-- TYPE: Content theme (TECH, REL, NEWS, FIC, etc.) - optional
-- CHANNEL: Source platform (YT, BOOK, TG, PODCASTS, etc.) - optional
-- Example: `EDU-TECH-YT` = Study technical content on YouTube
+```php
+'slots' => [
+    'Утро' => ['actions' => ['EDU','R'], 'days' => 'daily', 'time' => '08:00-09:30'],
+],
+'actions' => [
+    ['EDU' => ['tags' => [
+        ['code' => 'EDU-BOOK-AI', 'period' => 6, 'priority' => 5],
+        ['code' => 'EVT-TRIP', 'recurrence' => '3 months', 'last' => '2026-08-14', 'onMiss' => 'shift'],
+    ]]],
+],
+```
 
-**Priority-to-Period Mapping**:
-- Priority 5 → every 2 days (critical daily learning)
-- Priority 4 → every 4 days (important regular content)
-- Priority 3 → every 8 days (regular but not urgent)
-- Priority 2 → every 16 days (low priority, occasional)
-- Priority 1 → every 32 days (rare, optional)
-
-**Time Slots and Allowed Actions**:
-- Morning (Утро): EDU, R - focused learning/reading
-- Breakfast (Завтрак): V, A - light media during meals
-- Commute (Дорога): V, A - content during transportation
-- Walk (Прогулка): A - audio-only during exercise
-- Dinner (Ужин): V, A - content during meals
-- Evening (Вечер): V, R, A - leisure content/relaxation
+- A tag is defined **either** by `period` (minimum days between appearances) **or** by `recurrence` (calendar recurrence).
+- `days` says when the slot exists: `daily`, `weekdays`, `['weekday' => [...]]`, `['monthday' => [5,20]]`,
+  `['nth' => ['nth' => 1, 'weekday' => ['Sat','Sun'], 'in' => 'month']]`,
+  `['every' => ['every' => 2, 'unit' => 'weeks', 'from' => <rule>]]`, `['dates' => [...]]`,
+  `['except' => <rule>]`, `['dynamic' => callable|['cmd' => ...]]`.
+- `time` is a display detail (the dashboard widget), it does not affect the ICS (all events are all-day).
+- The name of a tag is not stored — the code is the identity.
 
 ## Running the Code
 
-**Initial Setup:**
 ```bash
-# Copy configuration template
-cp config/config.example.php config/config.php
-
-# Edit your personal settings
-nano config/config.php  # or use any editor
+make help                  # the list of the targets
+make up                    # generate 30 days from today, confirm, write the state
+make generate              # the same without the confirmation
+make show                  # print the stored schedule
+make ics FROM=2026-12-03 TO=2026-12-14   # export the all-day ICS of a range
+make history               # the state summary
+make slots                 # which slots exist on which day (rule debugging)
+make lint                  # php -l of every source file
 ```
 
-**Execute the scheduler:**
-```bash
-php scheduler.php
-```
+Direct calls: `php scheduler.php up|generate|show|ics|history|slots [--config=FILE]`.
 
-This will:
-1. Load configuration from `config/config.php`
-2. Generate a schedule for the current month (first day to last day)
-3. Output a formatted ASCII table of the entire month
-4. Create a tag summary table sorted by first usage date
-5. Generate statistics (fill rate, tag usage, etc.)
-6. Create `calendar_tags.ics` file with recurring events
-
-**Modify the schedule**: Edit `config/config.php`:
-- `tags` array: Add/modify tags with name, action, type, channel, priority
-- `priorityToPeriod` mapping: Adjust frequency for each priority level
-- `slots` array: Modify time slots and allowed actions
-- `allowSameDayRepetition`: Set to false to prevent tag repetition in one day
-
+**Modify the schedule**: edit `config/config.php` — the slots, the actions with their tags, the paths and the
+history settings. Run `make up` to regenerate: the new period takes the previous 30 days into account
+(the state file), so the tags do not repeat the pattern of the last period.
 
 ## Design
 
-Архитектура (core algorithm, files), important implementation details, known limitations, future extension points — в **[docs/DESIGN.md](docs/DESIGN.md)**.
+Архитектура (правила дней, алгоритм размещения, история, форматы файлов), важные детали реализации,
+известные ограничения и точки расширения — в **[docs/DESIGN.md](docs/DESIGN.md)**.
