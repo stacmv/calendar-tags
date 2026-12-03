@@ -1,6 +1,9 @@
 # Configuration file (contains personal settings)
 config/config.php
 
+# State: the generated schedule and the history of the previous periods
+state/
+
 # Generated files
 calendar_tags*.ics
 

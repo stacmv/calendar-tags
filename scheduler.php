@@ -1,21 +1,35 @@
 <?php
 /**
- * Calendar Tag Scheduler v2
+ * Calendar Tag Scheduler — command line entry point.
  *
- * Гибридный алгоритм распределения тегов по календарю
- * с генерацией повторяющихся событий на весь день в ICS
+ * Commands:
+ *   up       [--start=YYYY-MM-DD] [--days=30] [--lookback=30] [--strategies=a,b] [--seed=N]
+ *           generate a schedule, ask for confirmation and repeat until it is
+ *           accepted; the accepted schedule is written to the state file.
+ *   generate [--start=YYYY-MM-DD] [--days=30] [--seed=N] [--yes]
+ *           generate a schedule and write it to the state file right away.
+ *   show     [--from=YYYY-MM-DD] [--to=YYYY-MM-DD]
+ *           print the stored schedule.
+ *   ics      [--from=YYYY-MM-DD] [--to=YYYY-MM-DD] [--out=FILE]
+ *           export the stored schedule as an all-day ICS file.
+ *   history
+ *           print the state summary.
+ *   slots    [--from=YYYY-MM-DD] [--days=30]
+ *           print which slots exist on which day (rule debugging).
  */
 
 // ==================== POLYFILLS ====================
 
 if (!function_exists('mb_strlen')) {
-    function mb_strlen($str, $encoding = 'UTF-8') {
+    function mb_strlen($str, $encoding = 'UTF-8')
+    {
         return strlen(utf8_decode($str));
     }
 }
 
 if (!function_exists('mb_strwidth')) {
-    function mb_strwidth($str, $encoding = 'UTF-8') {
+    function mb_strwidth($str, $encoding = 'UTF-8')
+    {
         $str = preg_replace('/[\x00-\x1F\x7F]/u', '', $str);
         if (preg_match_all('/./su', $str, $matches)) {
             return count($matches[0]);
@@ -24,785 +38,471 @@ if (!function_exists('mb_strwidth')) {
     }
 }
 
-// ==================== CONFIGURATION ====================
+// ==================== BOOTSTRAP ====================
 
-$configFile = __DIR__ . '/config/config.php';
+require_once __DIR__ . '/src/AnchorStore.php';
+require_once __DIR__ . '/src/Recurrence.php';
+require_once __DIR__ . '/src/SlotTime.php';
+require_once __DIR__ . '/src/SlotDays.php';
+require_once __DIR__ . '/src/TagSpec.php';
+require_once __DIR__ . '/src/SlotSpec.php';
+require_once __DIR__ . '/src/Config.php';
+require_once __DIR__ . '/src/History.php';
+require_once __DIR__ . '/src/HistoryContext.php';
+require_once __DIR__ . '/src/HistoryStrategy.php';
+require_once __DIR__ . '/src/BalancePeriodsStrategy.php';
+require_once __DIR__ . '/src/BoostPriorityStrategy.php';
+require_once __DIR__ . '/src/NoStrategy.php';
+require_once __DIR__ . '/src/StrategyPipeline.php';
+require_once __DIR__ . '/src/PeriodMath.php';
+require_once __DIR__ . '/src/ShiftPlanner.php';
+require_once __DIR__ . '/src/Scheduler.php';
+require_once __DIR__ . '/src/ScheduleFile.php';
+require_once __DIR__ . '/src/IcsWriter.php';
+require_once __DIR__ . '/src/ObsidianCalendar.php';
+require_once __DIR__ . '/src/Output.php';
 
-if (!file_exists($configFile)) {
-    die("ERROR: Configuration file not found.\n\n" .
-        "Please copy config/config.example.php to config/config.php and customize your settings.\n" .
-        "Example: cp config/config.example.php config/config.php\n");
-}
-
-$config = require $configFile;
-
-$slots = $config['slots'];
-$allowSameDayRepetition = $config['allowSameDayRepetition'];
-$tagsData = $config['tags'];
-
-// ==================== CLASS ====================
+const EXIT_OK = 0;
+const EXIT_ERROR = 1;
 
 /**
- * Calendar Tag Scheduler
+ * Parse --key=value options and positional arguments.
  *
- * Distributes content tags across calendar time slots using
- * a priority-based hybrid scheduling algorithm
+ * @param array<int, string> $argv
+ * @return array{command: string, options: array<string, string|bool>, positional: array<int, string>}
  */
-class CalendarTagScheduler
+function parseArguments(array $argv): array
 {
-    private $tags = [];
-    private $strlenFunc;
-    private $slots = [];
-    private $schedule = [];
-    private $lastUsed = [];
-    private $tagFirstDates = [];
-    private $tagFirstSlots = [];
-    private $allowSameDayRepetition = true;
+    $args = array_slice($argv, 1);
+    $command = 'help';
+    $options = [];
+    $positional = [];
 
-    /**
-     * Constructor
-     *
-     * @param array $tagsData Array of tag definitions with 'code', 'name', 'period', and optional 'priority'
-     * @param array $slots Time slots with allowed actions
-     * @param bool $allowSameDayRepetition Allow tag repetition in one day
-     */
-    public function __construct($tagsData, $slots, $allowSameDayRepetition = true)
-    {
-        $this->allowSameDayRepetition = $allowSameDayRepetition;
-        $this->slots = $slots;
-
-        if (function_exists('mb_strwidth')) {
-            $this->strlenFunc = 'mb_strwidth';
-        } elseif (function_exists('mb_strlen')) {
-            $this->strlenFunc = 'mb_strlen';
-        } else {
-            $this->strlenFunc = 'strlen';
-        }
-
-        $this->initializeTags($tagsData);
-    }
-
-    /**
-     * Get string display length (UTF-8 aware)
-     *
-     * @param string $str String to measure
-     * @return int Display width
-     */
-    private function getStringLength($str)
-    {
-        $func = $this->strlenFunc;
-        if ($func === 'mb_strwidth' || $func === 'mb_strlen') {
-            return $func($str, 'UTF-8');
-        }
-        return strlen($str);
-    }
-
-    /**
-     * Initialize tags — derives 'action' from first segment of 'code'.
-     *
-     * Tag schema: ['code' => 'EDU-AI', 'name' => '...', 'period' => 3, 'priority' => 4]
-     * 'priority' is optional (defaults to 3) and used only as tiebreaker when
-     * multiple tags are eligible for the same slot on the same day.
-     *
-     * @param array $tagsData Raw tag data
-     */
-    private function initializeTags($tagsData)
-    {
-        $this->tags = [];
-        $this->lastUsed = [];
-        foreach ($tagsData as $tag) {
-            $tag['action'] = explode('-', $tag['code'])[0];
-            if (!isset($tag['priority'])) {
-                $tag['priority'] = 3;
-            }
-            $this->tags[] = $tag;
-            $this->lastUsed[$tag['code']] = null;
-        }
-    }
-
-    /**
-     * Generate schedule for specified period
-     *
-     * @param string $startDate Start date (YYYY-MM-DD)
-     * @param int $days Number of days to generate
-     * @return array Generated schedule
-     */
-    public function generateSchedule($startDate, $days = 30)
-    {
-        $this->schedule = [];
-        $this->tagFirstDates = [];
-        $this->tagFirstSlots = [];
-        $currentDate = new DateTime($startDate);
-
-        for ($i = 0; $i < $days; $i++) {
-            $dateStr = $currentDate->format('Y-m-d');
-            $this->schedule[$dateStr] = [];
-
-            $sortedSlots = $this->slots;
-            uasort($sortedSlots, function($a, $b) {
-                return count($a) - count($b);
-            });
-
-            foreach ($sortedSlots as $slotName => $allowedActions) {
-                $shuffledActions = $allowedActions;
-                shuffle($shuffledActions);
-
-                $finalTag = null;
-                foreach ($shuffledActions as $action) {
-                    $availableTags = $this->getAvailableTags($action, $currentDate);
-
-                    if (!empty($availableTags)) {
-                        $selectedTag = $this->selectBestTag($availableTags, $dateStr);
-
-                        $alreadyAssigned = false;
-                        if (!$this->allowSameDayRepetition) {
-                            foreach ($this->schedule[$dateStr] as $slot => $tag) {
-                                if ($tag !== null && $tag['code'] === $selectedTag['code']) {
-                                    $alreadyAssigned = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (!$alreadyAssigned) {
-                            $finalTag = $selectedTag;
-                            $this->lastUsed[$finalTag['code']] = clone $currentDate;
-
-                            if (!isset($this->tagFirstDates[$finalTag['code']])) {
-                                $this->tagFirstDates[$finalTag['code']] = $dateStr;
-                                $this->tagFirstSlots[$finalTag['code']] = $slotName;
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                $this->schedule[$dateStr][$slotName] = $finalTag;
-            }
-
-            $currentDate->modify('+1 day');
-        }
-
-        return $this->schedule;
-    }
-
-    /**
-     * Get available tags for action on given date
-     *
-     * @param string $action Action type (EDU, R, A, V)
-     * @param DateTime $currentDate Current date
-     * @return array Available tags
-     */
-    private function getAvailableTags($action, DateTime $currentDate)
-    {
-        $available = [];
-
-        foreach ($this->tags as $tag) {
-            if ($tag['action'] !== $action) continue;
-
-            if ($this->lastUsed[$tag['code']] === null) {
-                $available[] = $tag;
+    foreach ($args as $arg) {
+        if (str_starts_with($arg, '--')) {
+            $body = substr($arg, 2);
+            if (str_contains($body, '=')) {
+                [$key, $value] = explode('=', $body, 2);
+                $options[$key] = $value;
             } else {
-                $daysSinceLastUse = $currentDate->diff($this->lastUsed[$tag['code']])->days;
-                if ($daysSinceLastUse >= $tag['period']) {
-                    $available[] = $tag;
-                }
+                $options[$body] = true;
             }
+            continue;
         }
-
-        return $available;
+        if ($command === 'help') {
+            $command = $arg;
+            continue;
+        }
+        $positional[] = $arg;
     }
 
-    /**
-     * Select best tag from available options
-     *
-     * @param array $availableTags Available tags
-     * @param string $dateStr Current date string
-     * @return array Selected tag
-     */
-    private function selectBestTag($availableTags, $dateStr)
-    {
-        usort($availableTags, function ($a, $b) use ($dateStr) {
-            if ($a['priority'] !== $b['priority']) {
-                return $b['priority'] - $a['priority'];
-            }
+    return ['command' => $command, 'options' => $options, 'positional' => $positional];
+}
 
-            $daysA = $this->lastUsed[$a['code']] ? (new DateTime($dateStr))->diff($this->lastUsed[$a['code']])->days : 999;
-            $daysB = $this->lastUsed[$b['code']] ? (new DateTime($dateStr))->diff($this->lastUsed[$b['code']])->days : 999;
+$parsed = parseArguments($argv);
+$command = $parsed['command'];
+$options = $parsed['options'];
+$positional = $parsed['positional'];
 
-            if ($daysA !== $daysB) {
-                return $daysB - $daysA;
-            }
+$configFile = optionString($options, 'config', __DIR__ . '/config/config.php');
 
-            return rand(-1, 1);
-        });
+if ($command === 'help') {
+    echo "Calendar Tag Scheduler — Usage:\n\n";
+    echo "  php scheduler.php up       [--start=YYYY-MM-DD] [--days=30] [--lookback=30] [--strategies=a,b] [--seed=N]\n";
+    echo "  php scheduler.php generate [--start=YYYY-MM-DD] [--days=30] [--seed=N] [--yes]\n";
+    echo "  php scheduler.php show     [--from=YYYY-MM-DD] [--to=YYYY-MM-DD]\n";
+    echo "  php scheduler.php ics      [--from=YYYY-MM-DD] [--to=YYYY-MM-DD] [--out=FILE]\n";
+    echo "  php scheduler.php history\n";
+    echo "  php scheduler.php slots    [--from=YYYY-MM-DD] [--days=30]\n\n";
+    echo "  Общий ключ: --config=ПУТЬ (по умолчанию config/config.php)\n\n";
+    exit(EXIT_OK);
+}
 
-        return $availableTags[0];
+try {
+    switch ($command) {
+        case 'up':
+            exit(commandUp($configFile, $options, $positional));
+        case 'generate':
+            exit(commandGenerate($configFile, $options, $positional));
+        case 'show':
+            exit(commandShow($configFile, $options));
+        case 'ics':
+            exit(commandIcs($configFile, $options));
+        case 'history':
+            exit(commandHistory($configFile));
+        case 'slots':
+            exit(commandSlots($configFile, $options));
+        default:
+            echo "Неизвестная команда: '{$command}'\n\n";
+            echo "Команды: up, generate, show, ics, history, slots\n";
+            exit(EXIT_ERROR);
+    }
+} catch (RuntimeException $e) {
+    fwrite(STDERR, "\nОШИБКА: " . $e->getMessage() . "\n");
+    exit(EXIT_ERROR);
+} catch (InvalidArgumentException $e) {
+    fwrite(STDERR, "\nОШИБКА В КОНФИГУРАЦИИ: " . $e->getMessage() . "\n");
+    exit(EXIT_ERROR);
+}
+
+// ==================== COMMANDS ====================
+
+/**
+ * Generate a schedule and ask the user whether it is good.
+ */
+function commandUp(string $configFile, array $options, array $positional): int
+{
+    $config = Config::load($configFile);
+    $history = History::load($config->historyFile);
+    $config->bindAnchorStore($history);
+
+    $start = optionString($options, 'start', $positional[0] ?? date('Y-m-d'));
+    $days = (int)optionString($options, 'days', (string)($positional[1] ?? 30));
+    $lookback = (int)optionString($options, 'lookback', (string)$config->lookbackDays);
+    $strategies = optionList($options, 'strategies', $config->strategies);
+    $seed = isset($options['seed']) ? (int)$options['seed'] : null;
+
+    $end = (new DateTimeImmutable($start))->modify('+' . ($days - 1) . ' days')->format('Y-m-d');
+
+    echo "=== РАСПИСАНИЕ КАЛЕНДАРЯ ===\n";
+    echo "Период: {$start} — {$end} ({$days} дней)\n";
+    echo "История: последние {$lookback} дней, стратегии: " . implode(', ', $strategies) . "\n\n";
+
+    $attempt = 0;
+    while (true) {
+        $attempt++;
+        $currentSeed = $seed ?? random_int(1, PHP_INT_MAX);
+
+        $context = StrategyPipeline::context($config, $history, date('Y-m-d'), $lookback);
+        $pipeline = new StrategyPipeline($strategies);
+        $result = $pipeline->apply($config->tags, $context);
+
+        $scheduler = new Scheduler($config, $history, $result['tags'], $result['notes']);
+        $scheduler->setSeed($currentSeed);
+        $schedule = $scheduler->generate($start, $days);
+
+        echo Output::slotLegend($config) . "\n";
+        echo Output::scheduleTable($config, $schedule) . "\n";
+        echo Output::tagSummary($config, $scheduler->firstDates(), $scheduler->firstSlots()) . "\n";
+        echo Output::statistics($config, $schedule, $scheduler->firstDates());
+        echo Output::capacity($config, $schedule);
+
+        foreach ($scheduler->notes() as $note) {
+            echo "  • {$note}\n";
+        }
+        echo "\nПопытка {$attempt}, seed: {$currentSeed}\n";
+
+        if (isset($options['yes'])) {
+            break;
+        }
+
+        $answer = askConfirmation();
+        if ($answer === true) {
+            break;
+        }
+        echo "Не принято — генерируем заново.\n\n";
     }
 
-    /**
-     * Get schedule as Markdown table
-     *
-     * @return string Markdown formatted table
-     */
-    public function getScheduleTable()
-    {
-        $output = "| Дата | Утро | Завтрак | Дорога | Прогулка | Ужин | Вечер |\n";
-        $output .= "|------|------|---------|--------|----------|------|-------|\n";
+    $data = ScheduleFile::build($config, $schedule, $start, $days, date('c'));
+    ScheduleFile::write($config->scheduleFile, $data);
 
-        foreach ($this->schedule as $dateStr => $daySchedule) {
-            $row = "| $dateStr |";
-            foreach ($this->slots as $slotName => $_) {
-                $tag = $daySchedule[$slotName] ?? null;
-                $content = ($tag === null) ? '-' : $tag['code'];
-                $row .= " $content |";
-            }
-            $output .= $row . "\n";
+    $planned = [];
+    foreach ($schedule as $date => $slots) {
+        $row = [];
+        foreach ($slots as $slot => $tag) {
+            $row[$slot] = $tag === null ? null : $tag->code;
         }
+        $planned[$date] = $row;
+    }
+    $history->recordPlan($planned);
+    foreach ($scheduler->stateAnchors() as $code => $anchor) {
+        $history->setAnchor($code, $anchor);
+    }
+    $history->prune((new DateTimeImmutable(date('Y-m-d')))->modify('-' . $config->keepDays . ' days')->format('Y-m-d'));
+    $history->save($config->historyFile);
 
-        return $output;
+    echo "\n=== СОХРАНЕНО ===\n";
+    echo "Расписание: {$config->scheduleFile}\n";
+    echo "История:    {$config->historyFile}\n";
+
+    return EXIT_OK;
+}
+
+/**
+ * Generate a schedule without asking.
+ */
+function commandGenerate(string $configFile, array $options, array $positional): int
+{
+    $config = Config::load($configFile);
+    $history = History::load($config->historyFile);
+    $config->bindAnchorStore($history);
+
+    $start = optionString($options, 'start', $positional[0] ?? date('Y-m-d'));
+    $days = (int)optionString($options, 'days', (string)($positional[1] ?? 30));
+    $lookback = (int)optionString($options, 'lookback', (string)$config->lookbackDays);
+    $strategies = optionList($options, 'strategies', $config->strategies);
+    $seed = isset($options['seed']) ? (int)$options['seed'] : random_int(1, PHP_INT_MAX);
+
+    $context = StrategyPipeline::context($config, $history, date('Y-m-d'), $lookback);
+    $pipeline = new StrategyPipeline($strategies);
+    $result = $pipeline->apply($config->tags, $context);
+
+    $scheduler = new Scheduler($config, $history, $result['tags'], $result['notes']);
+    $scheduler->setSeed($seed);
+    $schedule = $scheduler->generate($start, $days);
+
+    $data = ScheduleFile::build($config, $schedule, $start, $days, date('c'));
+    ScheduleFile::write($config->scheduleFile, $data);
+
+    $planned = [];
+    foreach ($schedule as $date => $slots) {
+        $row = [];
+        foreach ($slots as $slot => $tag) {
+            $row[$slot] = $tag === null ? null : $tag->code;
+        }
+        $planned[$date] = $row;
+    }
+    $history->recordPlan($planned);
+    foreach ($scheduler->stateAnchors() as $code => $anchor) {
+        $history->setAnchor($code, $anchor);
+    }
+    $history->prune((new DateTimeImmutable(date('Y-m-d')))->modify('-' . $config->keepDays . ' days')->format('Y-m-d'));
+    $history->save($config->historyFile);
+
+    echo "=== РАСПИСАНИЕ КАЛЕНДАРЯ ===\n";
+    echo "Период: {$start} — " . (new DateTimeImmutable($start))->modify('+' . ($days - 1) . ' days')->format('Y-m-d')
+        . " ({$days} дней)\n";
+    echo "Seed: {$seed}\n\n";
+    echo Output::scheduleTable($config, $schedule) . "\n";
+    echo Output::statistics($config, $schedule, $scheduler->firstDates());
+
+    foreach ($scheduler->notes() as $note) {
+        echo "  • {$note}\n";
+    }
+    echo "\nРасписание: {$config->scheduleFile}\n";
+    echo "История:    {$config->historyFile}\n";
+
+    return EXIT_OK;
+}
+
+/**
+ * Print the stored schedule.
+ */
+function commandShow(string $configFile, array $options): int
+{
+    $config = Config::load($configFile);
+    $data = ScheduleFile::read($config->scheduleFile);
+
+    $from = optionString($options, 'from', null);
+    $to = optionString($options, 'to', null);
+
+    $headers = ['Дата'];
+    $slotOrder = [];
+    foreach ($data['days'] ?? [] as $date => $tuples) {
+        if ($from !== null && $date < $from) {
+            continue;
+        }
+        if ($to !== null && $date > $to) {
+            continue;
+        }
+        foreach ($tuples as $tuple) {
+            $slotOrder[$tuple[0]] = true;
+        }
+    }
+    foreach (array_keys($slotOrder) as $slot) {
+        $headers[] = (string)$slot;
     }
 
-    /**
-     * Get schedule as formatted ASCII table
-     *
-     * @param int|null $limit Limit number of days displayed
-     * @return string Formatted table
-     */
-    public function getScheduleTableFormatted($limit = null)
-    {
-        $headers = ['Дата'];
-        foreach ($this->slots as $slotName => $_) {
-            $headers[] = $slotName;
+    $rows = [];
+    foreach ($data['days'] ?? [] as $date => $tuples) {
+        if ($from !== null && $date < $from) {
+            continue;
         }
-
-        $rows = [];
-        $count = 0;
-        foreach ($this->schedule as $dateStr => $daySchedule) {
-            if ($limit !== null && $count >= $limit) {
-                break;
-            }
-            $row = [$dateStr];
-            foreach ($this->slots as $slotName => $_) {
-                $tag = $daySchedule[$slotName] ?? null;
-                $row[] = ($tag === null) ? '-' : $tag['code'];
-            }
-            $rows[] = $row;
-            $count++;
+        if ($to !== null && $date > $to) {
+            continue;
         }
-
-        $columnWidths = [];
-        foreach ($headers as $i => $header) {
-            $columnWidths[$i] = $this->getStringLength($header);
+        $cells = [];
+        foreach (array_keys($slotOrder) as $slot) {
+            $cells[$slot] = null;
         }
-        foreach ($rows as $row) {
-            foreach ($row as $i => $cell) {
-                $columnWidths[$i] = max($columnWidths[$i], $this->getStringLength($cell));
-            }
+        foreach ($tuples as $tuple) {
+            $cells[(string)$tuple[0]] = $tuple[2];
         }
-
-        $output = '';
-
-        $output .= '┌';
-        foreach ($columnWidths as $i => $width) {
-            $output .= str_repeat('─', $width + 2);
-            $output .= ($i < count($columnWidths) - 1) ? '┬' : '┐';
+        $row = [$date];
+        foreach (array_keys($slotOrder) as $slot) {
+            $row[] = $cells[$slot] === null ? '-' : (string)$cells[$slot];
         }
-        $output .= "\n";
-
-        $output .= '│';
-        foreach ($headers as $i => $header) {
-            $padding = $columnWidths[$i] - $this->getStringLength($header);
-            $output .= ' ' . $header . str_repeat(' ', $padding) . ' │';
-        }
-        $output .= "\n";
-
-        $output .= '├';
-        foreach ($columnWidths as $i => $width) {
-            $output .= str_repeat('─', $width + 2);
-            $output .= ($i < count($columnWidths) - 1) ? '┼' : '┤';
-        }
-        $output .= "\n";
-
-        foreach ($rows as $row) {
-            $output .= '│';
-            foreach ($row as $i => $cell) {
-                $padding = $columnWidths[$i] - $this->getStringLength($cell);
-                $output .= ' ' . $cell . str_repeat(' ', $padding) . ' │';
-            }
-            $output .= "\n";
-        }
-
-        $output .= '└';
-        foreach ($columnWidths as $i => $width) {
-            $output .= str_repeat('─', $width + 2);
-            $output .= ($i < count($columnWidths) - 1) ? '┴' : '┘';
-        }
-        $output .= "\n";
-
-        return $output;
+        $rows[] = $row;
     }
 
-    /**
-     * Get tag summary as Markdown table
-     *
-     * @return string Markdown formatted summary
-     */
-    public function getTagSummary()
-    {
-        $summary = "| Тег (Код) | Приоритет | Период (дней) | Первая дата |\n";
-        $summary .= "|-----------|-----------|---------------|-------------|\n";
+    $period = $data['period'] ?? [];
+    echo "=== РАСПИСАНИЕ (из файла) ===\n";
+    echo "Период: " . ($period['start'] ?? '?') . ' — ' . ($period['end'] ?? '?')
+        . ", сгенерировано: " . ($data['generatedAt'] ?? '?') . "\n";
+    echo "Часовой пояс: " . ($data['timezone'] ?? '?') . "\n\n";
 
-        asort($this->tagFirstDates);
+    echo Output::table($headers, $rows);
 
-        foreach ($this->tagFirstDates as $code => $firstDate) {
-            $tag = null;
-            foreach ($this->tags as $t) {
-                if ($t['code'] === $code) {
-                    $tag = $t;
-                    break;
-                }
-            }
+    return EXIT_OK;
+}
 
-            if ($tag) {
-                $summary .= "| {$tag['code']} | {$tag['priority']} | {$tag['period']} | $firstDate |\n";
-            }
-        }
+/**
+ * Export the stored schedule as ICS.
+ */
+function commandIcs(string $configFile, array $options): int
+{
+    $config = Config::load($configFile);
+    $data = ScheduleFile::read($config->scheduleFile);
 
-        return $summary;
+    $from = optionString($options, 'from', null);
+    $to = optionString($options, 'to', null);
+    $out = optionString($options, 'out', null);
+
+    if ($out === null) {
+        $period = $data['period'] ?? [];
+        $suffix = ($from ?? ($period['start'] ?? date('Y-m-d')));
+        $out = 'calendar_tags_' . $suffix . '.ics';
     }
 
-    /**
-     * Get tag summary as formatted ASCII table
-     *
-     * @return string Formatted table
-     */
-    public function getTagSummaryFormatted()
-    {
-        $headers = ['Тег (Код)', 'Приоритет', 'Период (дней)', 'Первая дата'];
+    $ics = IcsWriter::fromSchedule($data, $from, $to);
+    file_put_contents($out, $ics);
 
-        asort($this->tagFirstDates);
+    $events = substr_count($ics, 'BEGIN:VEVENT');
 
-        $rows = [];
-        foreach ($this->tagFirstDates as $code => $firstDate) {
-            $tag = null;
-            foreach ($this->tags as $t) {
-                if ($t['code'] === $code) {
-                    $tag = $t;
-                    break;
-                }
-            }
-
-            if ($tag) {
-                $rows[] = [
-                    $tag['code'],
-                    (string)$tag['priority'],
-                    (string)$tag['period'],
-                    $firstDate
-                ];
-            }
-        }
-
-        $columnWidths = [];
-        foreach ($headers as $i => $header) {
-            $columnWidths[$i] = $this->getStringLength($header);
-        }
-        foreach ($rows as $row) {
-            foreach ($row as $i => $cell) {
-                $columnWidths[$i] = max($columnWidths[$i], $this->getStringLength($cell));
-            }
-        }
-
-        $output = '';
-
-        $output .= '┌';
-        foreach ($columnWidths as $i => $width) {
-            $output .= str_repeat('─', $width + 2);
-            $output .= ($i < count($columnWidths) - 1) ? '┬' : '┐';
-        }
-        $output .= "\n";
-
-        $output .= '│';
-        foreach ($headers as $i => $header) {
-            $padding = $columnWidths[$i] - $this->getStringLength($header);
-            $output .= ' ' . $header . str_repeat(' ', $padding) . ' │';
-        }
-        $output .= "\n";
-
-        $output .= '├';
-        foreach ($columnWidths as $i => $width) {
-            $output .= str_repeat('─', $width + 2);
-            $output .= ($i < count($columnWidths) - 1) ? '┼' : '┤';
-        }
-        $output .= "\n";
-
-        foreach ($rows as $row) {
-            $output .= '│';
-            foreach ($row as $i => $cell) {
-                $padding = $columnWidths[$i] - $this->getStringLength($cell);
-                $output .= ' ' . $cell . str_repeat(' ', $padding) . ' │';
-            }
-            $output .= "\n";
-        }
-
-        $output .= '└';
-        foreach ($columnWidths as $i => $width) {
-            $output .= str_repeat('─', $width + 2);
-            $output .= ($i < count($columnWidths) - 1) ? '┴' : '┘';
-        }
-        $output .= "\n";
-
-        return $output;
+    echo "=== ICS СОЗДАН ===\n";
+    echo "Файл: {$out}\n";
+    echo "Событий: {$events}\n";
+    if ($from !== null || $to !== null) {
+        echo "Диапазон: " . ($from ?? 'начало') . ' — ' . ($to ?? 'конец') . "\n";
     }
+    echo "Формат: события на весь день (весь день = один диапазон времени слота не попадает в ICS)\n";
 
-    /**
-     * Generate ICS calendar file with individual events
-     *
-     * @param string $filename Output filename
-     * @return string Filename created
-     */
-    public function generateICS($filename = 'calendar_tags.ics')
-    {
-        $ics = "BEGIN:VCALENDAR\r\n";
-        $ics .= "VERSION:2.0\r\n";
-        $ics .= "PRODID:-//Calendar Tag Scheduler//RU\r\n";
-        $ics .= "CALSCALE:GREGORIAN\r\n";
-        $ics .= "METHOD:PUBLISH\r\n";
-        $ics .= "X-WR-CALNAME:Теги информационного потребления\r\n";
-        $ics .= "X-WR-TIMEZONE:Europe/Moscow\r\n";
+    return EXIT_OK;
+}
 
-        foreach ($this->schedule as $dateStr => $daySchedule) {
-            foreach ($daySchedule as $slotName => $tag) {
-                if ($tag !== null) {
-                    $ics .= $this->createSingleEvent($dateStr, $slotName, $tag);
-                }
-            }
-        }
+/**
+ * Print the state summary.
+ */
+function commandHistory(string $configFile): int
+{
+    $config = Config::load($configFile);
+    $history = History::load($config->historyFile);
 
-        $ics .= "END:VCALENDAR\r\n";
+    echo "=== ИСТОРИЯ ===\n\n";
+    echo "Файл: {$config->historyFile}\n";
+    echo "Обновлён: " . ($history->updatedAt ?: '—') . "\n";
+    echo 'Запланировано дней: ' . count($history->planned) . "\n";
+    echo 'Отмечено выполненных: ' . count($history->done) . "\n\n";
 
-        file_put_contents($filename, $ics);
-        return $filename;
-    }
-
-    /**
-     * Create single event for ICS file
-     *
-     * @param string $dateStr Event date (YYYY-MM-DD)
-     * @param string $slotName Time slot name
-     * @param array $tag Tag data
-     * @return string ICS VEVENT block
-     */
-    private function createSingleEvent($dateStr, $slotName, $tag)
-    {
-        $date = new DateTime($dateStr);
-        $dateFormatted = $date->format('Ymd');
-
-        $uid = md5($dateStr . '|' . $slotName . '|' . $tag['code']) . '@scheduler';
-
-        $event = "BEGIN:VEVENT\r\n";
-        $event .= "UID:{$uid}\r\n";
-        $event .= "DTSTAMP:" . date('Ymd\\THis\\Z') . "\r\n";
-        $event .= "DTSTART;VALUE=DATE:{$dateFormatted}\r\n";
-        $event .= "SUMMARY:{$slotName}: {$tag['code']}\r\n";
-
-        $actionNames = [
-            'EDU' => 'Изучать',
-            'R' => 'Читать',
-            'A' => 'Слушать',
-            'V' => 'Смотреть'
+    $headers = ['Тег', 'Последний план', 'Выполнено', 'Использований', 'Якорь'];
+    $rows = [];
+    foreach ($config->tags as $code => $tag) {
+        $rows[] = [
+            $code,
+            $history->lastPlanned($code) ?? '—',
+            $history->lastDone($code) ?? '—',
+            (string)(($history->tags[$code]['uses'] ?? 0)),
+            $history->anchor($code) ?? '—',
         ];
-        $actionName = $actionNames[$tag['action']] ?? $tag['action'];
-        $event .= "DESCRIPTION:{$tag['name']} ({$actionName})\r\n";
-        $event .= "CATEGORIES:{$tag['action']}\r\n";
-        $event .= "STATUS:CONFIRMED\r\n";
-        $event .= "TRANSP:TRANSPARENT\r\n";
-        $event .= "END:VEVENT\r\n";
+    }
+    echo Output::table($headers, $rows);
 
-        return $event;
+    if (!empty($history->ruleAnchors)) {
+        echo "\nЯкоря правил:\n";
+        foreach ($history->ruleAnchors as $key => $date) {
+            echo "  " . substr((string)$key, 0, 12) . "… → {$date}\n";
+        }
     }
 
-    /**
-     * Get scheduling statistics
-     *
-     * @return array Statistics array
-     */
-    public function getStatistics()
-    {
-        $stats = [
-            'total_days' => count($this->schedule),
-            'empty_days' => 0,
-            'days_with_content' => 0,
-            'total_tags' => count($this->tags),
-            'used_tags' => count($this->tagFirstDates),
-            'unused_tags' => count($this->tags) - count($this->tagFirstDates)
+    return EXIT_OK;
+}
+
+/**
+ * Print the slots of every day (rule debugging).
+ */
+function commandSlots(string $configFile, array $options): int
+{
+    $config = Config::load($configFile);
+    $history = History::load($config->historyFile);
+    $config->bindAnchorStore($history);
+
+    $from = optionString($options, 'from', date('Y-m-d'));
+    $days = (int)optionString($options, 'days', '30');
+
+    $headers = ['Дата', 'День', 'Слоты'];
+    $rows = [];
+
+    $cursor = new DateTimeImmutable($from);
+    $names = [1 => 'Пн', 2 => 'Вт', 3 => 'Ср', 4 => 'Чт', 5 => 'Пт', 6 => 'Сб', 7 => 'Вс'];
+
+    for ($i = 0; $i < $days; $i++) {
+        $present = [];
+        foreach ($config->slots as $name => $spec) {
+            $decision = $spec->days->evaluate($cursor);
+            if ($decision === false) {
+                continue;
+            }
+            $actions = ($decision === true) ? $spec->actions : $decision;
+            $present[] = $name . '(' . implode(',', $actions) . ')';
+        }
+        $rows[] = [
+            $cursor->format('Y-m-d'),
+            $names[(int)$cursor->format('N')],
+            empty($present) ? '—' : implode(' ', $present),
         ];
-
-        foreach ($this->schedule as $daySchedule) {
-            $hasContent = false;
-            foreach ($daySchedule as $tag) {
-                if ($tag !== null) {
-                    $hasContent = true;
-                    break;
-                }
-            }
-            if ($hasContent) {
-                $stats['days_with_content']++;
-            } else {
-                $stats['empty_days']++;
-            }
-        }
-
-        return $stats;
+        $cursor = $cursor->modify('+1 day');
     }
 
-    /**
-     * Print formatted statistics
-     *
-     * @return string Formatted statistics
-     */
-    public function printStatistics()
-    {
-        $stats = $this->getStatistics();
+    echo "=== СЛОТЫ ПО ДНЯМ ===\n\n";
+    echo Output::table($headers, $rows);
 
-        $output = "\n=== СТАТИСТИКА ===\n\n";
-        $output .= "Всего дней в расписании: {$stats['total_days']}\n";
-        $output .= "Дней с контентом: {$stats['days_with_content']}\n";
-        $output .= "Полностью пустых дней: {$stats['empty_days']}\n";
-        $output .= "Процент заполнения: " . round(($stats['days_with_content'] / $stats['total_days']) * 100, 1) . "%\n";
-        $output .= "\nВсего тегов определено: {$stats['total_tags']}\n";
-        $output .= "Использовано в расписании: {$stats['used_tags']}\n";
-        $output .= "Не использовано: {$stats['unused_tags']}\n";
-
-        if ($stats['unused_tags'] > 0) {
-            $output .= "\nНеиспользованные теги:\n";
-            foreach ($this->tags as $tag) {
-                if (!isset($this->tagFirstDates[$tag['code']])) {
-                    $output .= "  - {$tag['code']} (приоритет: {$tag['priority']}, период: {$tag['period']} дн.) — {$tag['name']}\n";
-                }
-            }
-        }
-
-        return $output;
-    }
-
-    /**
-     * Analyse slot capacity vs tag demand.
-     *
-     * For each slot, calculates how many appearances all eligible tags want
-     * over the given period. Tags shared across multiple slots distribute their
-     * demand proportionally (demand per slot = days/period/numSlotsWithThatAction).
-     *
-     * @param int $days Schedule period in days
-     * @return array Per-slot analysis: demand, supply, ratio, per-action breakdown
-     */
-    public function analyzeCapacity(int $days): array
-    {
-        // How many slots allow each action type
-        $slotsPerAction = [];
-        foreach ($this->slots as $slotName => $actions) {
-            foreach ($actions as $action) {
-                $slotsPerAction[$action][] = $slotName;
-            }
-        }
-
-        $result = [];
-        foreach ($this->slots as $slotName => $actions) {
-            $slotDemand = 0.0;
-            $actionBreakdown = [];
-
-            foreach ($actions as $action) {
-                $numSlots = count($slotsPerAction[$action] ?? [1]);
-                $actionDemand = 0.0;
-                $contributors = [];
-
-                foreach ($this->tags as $tag) {
-                    if ($tag['action'] !== $action) continue;
-                    $contribution = (float)$days / $tag['period'] / $numSlots;
-                    $actionDemand += $contribution;
-                    $contributors[] = [
-                        'code'         => $tag['code'],
-                        'period'       => $tag['period'],
-                        'contribution' => $contribution,
-                    ];
-                }
-
-                usort($contributors, fn($a, $b) => $b['contribution'] <=> $a['contribution']);
-
-                $actionBreakdown[$action] = [
-                    'demand'              => $actionDemand,
-                    'tag_count'           => count($contributors),
-                    'num_eligible_slots'  => $numSlots,
-                    'contributors'        => $contributors,
-                ];
-                $slotDemand += $actionDemand;
-            }
-
-            $result[$slotName] = [
-                'demand'  => $slotDemand,
-                'supply'  => $days,
-                'ratio'   => $days > 0 ? $slotDemand / $days : 0.0,
-                'actions' => $actionBreakdown,
-            ];
-        }
-
-        return $result;
-    }
-
-    /**
-     * Print formatted slot capacity analysis with overload warnings.
-     *
-     * Status thresholds:
-     *   ✓           load ≤ 85 %  — healthy
-     *   ⚠ ВЫСОКАЯ  85–130 %     — tight, some tags may occasionally miss
-     *   ✗ ПЕРЕГРУЗКА > 130 %    — overloaded, tags will be permanently skipped
-     *
-     * @param int $days Schedule period in days
-     * @return string Formatted output
-     */
-    public function printCapacityAnalysis(int $days): string
-    {
-        $analysis = $this->analyzeCapacity($days);
-        $output = "\n=== АНАЛИЗ ЁМКОСТИ СЛОТОВ ===\n\n";
-
-        $headers = ['Слот', 'Действия', 'Тегов', 'Спрос', 'Слотов', 'Загрузка', 'Статус'];
-        $rows = [];
-
-        foreach ($analysis as $slotName => $data) {
-            $actions   = implode('+', array_keys($data['actions']));
-            $totalTags = array_sum(array_column($data['actions'], 'tag_count'));
-            $demand    = number_format($data['demand'], 1);
-            $pct       = round($data['ratio'] * 100) . '%';
-
-            if ($data['ratio'] > 1.3) {
-                $status = '✗ ПЕРЕГРУЗКА';
-            } elseif ($data['ratio'] > 0.85) {
-                $status = '⚠ ВЫСОКАЯ';
-            } else {
-                $status = '✓';
-            }
-
-            $rows[] = [$slotName, $actions, (string)$totalTags, $demand, (string)$days, $pct, $status];
-        }
-
-        $columnWidths = [];
-        foreach ($headers as $i => $h) {
-            $columnWidths[$i] = $this->getStringLength($h);
-        }
-        foreach ($rows as $row) {
-            foreach ($row as $i => $cell) {
-                $columnWidths[$i] = max($columnWidths[$i], $this->getStringLength($cell));
-            }
-        }
-
-        $sep = function(string $l, string $m, string $r) use ($columnWidths): string {
-            $s = $l;
-            foreach ($columnWidths as $i => $w) {
-                $s .= str_repeat('─', $w + 2) . ($i < count($columnWidths) - 1 ? $m : $r);
-            }
-            return $s . "\n";
-        };
-
-        $output .= $sep('┌', '┬', '┐');
-        $output .= '│';
-        foreach ($headers as $i => $h) {
-            $output .= ' ' . $h . str_repeat(' ', $columnWidths[$i] - $this->getStringLength($h)) . ' │';
-        }
-        $output .= "\n";
-        $output .= $sep('├', '┼', '┤');
-        foreach ($rows as $row) {
-            $output .= '│';
-            foreach ($row as $i => $cell) {
-                $output .= ' ' . $cell . str_repeat(' ', $columnWidths[$i] - $this->getStringLength($cell)) . ' │';
-            }
-            $output .= "\n";
-        }
-        $output .= $sep('└', '┴', '┘');
-
-        // Detailed breakdown for overloaded slots
-        $overloaded = array_filter($analysis, fn($d) => $d['ratio'] > 1.3);
-        if (!empty($overloaded)) {
-            $output .= "\nПодробности перегруженных слотов:\n";
-            foreach ($overloaded as $slotName => $data) {
-                foreach ($data['actions'] as $action => $info) {
-                    if ($info['tag_count'] === 0) continue;
-                    $demand = number_format($info['demand'], 1);
-                    $output .= "\n  {$slotName} / {$action}  ({$info['tag_count']} тегов, спрос {$demand} из {$days}):\n";
-                    foreach ($info['contributors'] as $c) {
-                        $output .= sprintf("    %-24s  period=%-3d  вклад=%.1f\n",
-                            $c['code'], $c['period'], $c['contribution']);
-                    }
-                }
-            }
-            $output .= "\n  Совет: увеличьте 'period' у тегов с высоким вкладом.\n";
-            $output .= "  Цель: sum(1/period) для всех тегов слота ≤ 1.0\n";
-        }
-
-        return $output;
-    }
+    return EXIT_OK;
 }
 
-// ==================== USAGE ====================
+// ==================== HELPERS ====================
 
-$scheduler = new CalendarTagScheduler($tagsData, $slots, $allowSameDayRepetition);
-
-// Parse command-line arguments for date range
-if (isset($argv[1]) && ($argv[1] === '--help' || $argv[1] === '-h')) {
-    echo "Calendar Tag Scheduler - Usage:\n\n";
-    echo "  php scheduler.php [start_date] [days|end_date]\n\n";
-    echo "Examples:\n";
-    echo "  php scheduler.php                         - current month from day 1\n";
-    echo "  php scheduler.php today                   - from today to end of current month\n";
-    echo "  php scheduler.php 2026-01-22              - from Jan 22 to end of month\n";
-    echo "  php scheduler.php 2026-01-22 10           - from Jan 22 for 10 days\n";
-    echo "  php scheduler.php 2026-01-22 2026-02-15   - from Jan 22 to Feb 15\n\n";
-    exit(0);
-}
-
-$startDate = date('Y-m-01');
-$days = (int)date('t');
-
-if (isset($argv[1])) {
-    if ($argv[1] === 'today') {
-        $startDate = date('Y-m-d');
-        $days = (int)date('t') - (int)date('j') + 1; // remaining days in month
-    } else {
-        $startDate = $argv[1];
-
-        if (isset($argv[2])) {
-            // Check if second argument is a number (days) or a date (end date)
-            if (is_numeric($argv[2])) {
-                $days = (int)$argv[2];
-            } else {
-                // Calculate days between start and end date
-                $start = new DateTime($startDate);
-                $end = new DateTime($argv[2]);
-                $days = (int)$end->diff($start)->days + 1;
-            }
-        } else {
-            // Default: until end of month from start date
-            $start = new DateTime($startDate);
-            $days = (int)$start->format('t') - (int)$start->format('j') + 1;
-        }
+function optionString(array $options, string $key, ?string $default): ?string
+{
+    if (!isset($options[$key])) {
+        return $default;
     }
+    $value = $options[$key];
+    if ($value === true) {
+        return $default;
+    }
+    return (string)$value;
 }
 
-$scheduler->generateSchedule($startDate, $days);
+/**
+ * @return array<int, string>
+ */
+function optionList(array $options, string $key, array $default): array
+{
+    $value = optionString($options, $key, null);
+    if ($value === null) {
+        return $default;
+    }
+    $items = array_values(array_filter(array_map('trim', explode(',', $value)), function ($item) {
+        return $item !== '';
+    }));
 
-$endDate = (new DateTime($startDate))->modify('+' . ($days - 1) . ' days')->format('Y-m-d');
-echo "=== РАСПИСАНИЕ КАЛЕНДАРЯ ===\n";
-echo "Период: $startDate — $endDate ($days дней)\n\n";
-echo $scheduler->getScheduleTableFormatted();
+    return empty($items) ? $default : $items;
+}
 
-echo "\n=== СВОДКА ПО ТЕГАМ ===\n\n";
-echo $scheduler->getTagSummaryFormatted();
+/**
+ * Ask the user whether the schedule is good.
+ */
+function askConfirmation(): bool
+{
+    echo "\nРасписание подходит? (ok — принять, иначе — сгенерировать заново): ";
+    $answer = fgets(STDIN);
 
-echo $scheduler->printStatistics();
-echo $scheduler->printCapacityAnalysis($days);
+    if ($answer === false) {
+        echo "\n";
+        return true;
+    }
 
-$icsFile = $scheduler->generateICS("calendar_tags_{$startDate}_{$days}.ics");
-echo "\n\n=== ICS-ФАЙЛ СОЗДАН ===\n";
-echo "Файл: $icsFile\n";
-echo "Формат: Отдельные события на весь день для каждого вхождения тега\n";
-echo "Каждое вхождение тега в расписании - это отдельное событие.\n";
-echo "Вы можете импортировать его в Google Calendar, Outlook, Apple Calendar или другой календарь.\n";
+    $answer = mb_strtolower(trim($answer));
+
+    return in_array($answer, ['ok', 'оk', 'ок', 'да', 'y', 'yes', '1'], true);
+}
