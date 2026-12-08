@@ -48,6 +48,7 @@ require_once __DIR__ . '/src/TagSpec.php';
 require_once __DIR__ . '/src/SlotSpec.php';
 require_once __DIR__ . '/src/Config.php';
 require_once __DIR__ . '/src/CompatibilityRules.php';
+require_once __DIR__ . '/src/WeeklyProjects.php';
 require_once __DIR__ . '/src/History.php';
 require_once __DIR__ . '/src/HistoryContext.php';
 require_once __DIR__ . '/src/HistoryStrategy.php';
@@ -154,6 +155,7 @@ try {
 function commandUp(string $configFile, array $options, array $positional): int
 {
     $config = Config::load($configFile);
+    printWarnings($config);
     $history = History::load($config->historyFile);
     $config->bindAnchorStore($history);
 
@@ -235,6 +237,7 @@ function commandUp(string $configFile, array $options, array $positional): int
 function commandGenerate(string $configFile, array $options, array $positional): int
 {
     $config = Config::load($configFile);
+    printWarnings($config);
     $history = History::load($config->historyFile);
     $config->bindAnchorStore($history);
 
@@ -292,6 +295,7 @@ function commandGenerate(string $configFile, array $options, array $positional):
 function commandShow(string $configFile, array $options): int
 {
     $config = Config::load($configFile);
+    printWarnings($config);
     $data = ScheduleFile::read($config->scheduleFile);
 
     $from = optionString($options, 'from', null);
@@ -353,6 +357,7 @@ function commandShow(string $configFile, array $options): int
 function commandIcs(string $configFile, array $options): int
 {
     $config = Config::load($configFile);
+    printWarnings($config);
     $data = ScheduleFile::read($config->scheduleFile);
 
     $from = optionString($options, 'from', null);
@@ -387,6 +392,7 @@ function commandIcs(string $configFile, array $options): int
 function commandHistory(string $configFile): int
 {
     $config = Config::load($configFile);
+    printWarnings($config);
     $history = History::load($config->historyFile);
 
     echo "=== ИСТОРИЯ ===\n\n";
@@ -424,6 +430,7 @@ function commandHistory(string $configFile): int
 function commandSlots(string $configFile, array $options): int
 {
     $config = Config::load($configFile);
+    printWarnings($config);
     $history = History::load($config->historyFile);
     $config->bindAnchorStore($history);
 
@@ -461,6 +468,16 @@ function commandSlots(string $configFile, array $options): int
 }
 
 // ==================== HELPERS ====================
+
+/**
+ * Print the problems of the config that are not fatal.
+ */
+function printWarnings(Config $config): void
+{
+    foreach ($config->warnings as $warning) {
+        echo "  ⚠ {$warning}\n";
+    }
+}
 
 function optionString(array $options, string $key, ?string $default): ?string
 {

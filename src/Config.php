@@ -54,6 +54,9 @@ class Config
     /** Compatibility rules between the tags. */
     public CompatibilityRules $rules;
 
+    /** @var array<int, string> the problems of the config that are not fatal */
+    public array $warnings = [];
+
     public string $root;
 
     private function __construct(string $root)
@@ -80,9 +83,11 @@ class Config
         }
 
         $config = new self(dirname($file, 2));
+        // The paths first: the tags of an action may be computed by a callable
+        // that reads them.
+        $config->parseMisc($data);
         $config->parseSlots($data);
         $config->parseActions($data);
-        $config->parseMisc($data);
 
         if (isset($data['rules'])) {
             if (!is_array($data['rules'])) {
@@ -162,12 +167,25 @@ class Config
                 }
                 $action = strtoupper(trim($action));
 
-                if (!is_array($actionSpec) || !isset($actionSpec['tags']) || !is_array($actionSpec['tags'])) {
+                if (!is_array($actionSpec) || !isset($actionSpec['tags'])) {
                     throw new RuntimeException("Действие '{$action}': ожидается ключ 'tags' со списком тегов");
                 }
 
+                $tagList = $actionSpec['tags'];
+
+                // The tags of an action may be computed at runtime: a callable
+                // returns the list of the tag definitions.
+                if (is_callable($tagList)) {
+                    $tagList = call_user_func($tagList, $this);
+                    if (!is_array($tagList)) {
+                        throw new RuntimeException(
+                            "Действие '{$action}': callable должен вернуть массив тегов"
+                        );
+                    }
+                }
+
                 $codes = [];
-                foreach ($actionSpec['tags'] as $tagDef) {
+                foreach ($tagList as $tagDef) {
                     $tag = $this->parseTag($action, $tagDef);
                     if (isset($this->tags[$tag->code])) {
                         throw new RuntimeException("Тег '{$tag->code}' объявлен дважды");
@@ -207,9 +225,8 @@ class Config
         $code = trim($tagDef['code']);
         $prefix = strtoupper(explode('-', $code)[0]);
         if ($prefix !== $action) {
-            throw new RuntimeException(
-                "Тег '{$code}': первый сегмент кода ('{$prefix}') не совпадает с действием '{$action}'"
-            );
+            // Legacy: the code of a tag does not have to start with its action.
+            $this->warnings[] = "Тег '{$code}': первый сегмент кода ('{$prefix}') не совпадает с действием '{$action}'";
         }
 
         $hasPeriod = isset($tagDef['period']);

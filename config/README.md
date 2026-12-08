@@ -72,6 +72,23 @@ exit code 0/1/2.
 ],
 ```
 
+The list of the tags may also be a **callable** — it is called when the config is loaded and must
+return the list of the tag definitions:
+
+```php
+['PR' => ['tags' => function (Config $config) {
+    return WeeklyProjects::tagsForWeek(
+        $config->paths['week_plan'] ?? '',
+        ['Работа', 'Дело и Развитие'],
+        5
+    );
+}]],
+```
+
+`WeeklyProjects` reads the plan of the current week (`@Weekly/<ISO week>.md`, the counters in the name
+are tolerated), counts the tasks of the given sections and turns the busiest projects into tags
+(`PR-<project>`); the period and the priority come from the profile by the rank.
+
 | Property | Meaning |
 |---|---|
 | `code` | the code of the tag; the first segment is the action |

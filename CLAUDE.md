@@ -19,6 +19,7 @@ calendar-tags/
 │   ├── DayRules.php         # the rule engine of the days (daily/weekday/monthday/nth/every/dates/except/dynamic)
 │   ├── SlotTime.php         # time windows of a slot ('10:00-12:00, 20:00-21:00' or the whole day)
 │   ├── CompatibilityRules.php # mutex / together between the tags
+│   ├── WeeklyProjects.php    # the projects of the week plan → the dynamic tags
 │   ├── Recurrence.php       # calendar recurrence ('3 months', '6 weeks', '2 years')
 │   ├── Scheduler.php        # the scheduling algorithm
 │   ├── PeriodMath.php       # the length of a period — the single place to change the shift math
@@ -58,6 +59,10 @@ The configuration is a PHP file that returns an array:
         ['code' => 'SPORT-тренер', 'times' => '3/week',
          'days' => [['weekday' => ['Пн','Ср','Пт']]], 'required' => true],
     ]]],
+    // the tags may also be a callable — they are computed when the config is loaded
+    ['PR' => ['tags' => fn(Config $config) => WeeklyProjects::tagsForWeek(
+        $config->paths['week_plan'], ['Работа', 'Дело и Развитие'], 5
+    )]],
 ],
 'rules' => [
     ['mutex' => ['SPORT-тренер', 'SPORT-бег']],
