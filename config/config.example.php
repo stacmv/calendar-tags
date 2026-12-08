@@ -78,6 +78,10 @@ return [
             'days'    => 'daily',
             'time'    => '21:00-23:00',
         ],
+        'Спорт' => [
+            'actions' => ['SPORT'],
+            'days'    => 'daily',
+        ],
     ],
 
     /**
@@ -100,6 +104,29 @@ return [
             ['code' => 'EVT-TRIP', 'recurrence' => '3 months', 'last' => '2026-08-14',
              'priority' => 5, 'onMiss' => 'shift'],
         ]]],
+        // A fixed appointment: every Monday, Wednesday and Friday. The tag is
+        // expected on those days — when it does not fit into a slot, the
+        // 'onMiss' policy decides (for a required tag the default is 'shift').
+        ['SPORT' => ['tags' => [
+            ['code' => 'SPORT-тренер', 'times' => '3/week',
+             'days' => [['weekday' => ['Пн', 'Ср', 'Пт']]], 'required' => true,
+             'priority' => 5],
+            // Two or three times a week, on any day but the training days.
+            ['code' => 'SPORT-бег', 'times' => '2-3/week',
+             'days' => [['except' => ['weekday' => ['Пн', 'Ср', 'Пт']]]],
+             'priority' => 3],
+        ]]],
+    ],
+
+    /**
+     * Compatibility rules between the tags.
+     *
+     *   ['mutex'    => [...]] — not more than one tag of the group per day; the
+     *                          conflict is resolved by the priority.
+     *   ['together' => [...]] — the two tags belong to the same day.
+     */
+    'rules' => [
+        ['mutex' => ['SPORT-тренер', 'SPORT-бег']],
     ],
 
     /**

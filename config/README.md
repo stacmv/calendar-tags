@@ -66,6 +66,8 @@ exit code 0/1/2.
     ['EDU' => ['tags' => [
         ['code' => 'EDU-BOOK-AI', 'period' => 6, 'priority' => 5],
         ['code' => 'EVT-TRIP', 'recurrence' => '3 months', 'last' => '2026-08-14', 'onMiss' => 'shift'],
+        ['code' => 'SPORT-тренер', 'times' => '3/week',
+         'days' => [['weekday' => ['Пн', 'Ср', 'Пт']]], 'required' => true],
     ]]],
 ],
 ```
@@ -74,11 +76,34 @@ exit code 0/1/2.
 |---|---|
 | `code` | the code of the tag; the first segment is the action |
 | `period` | minimum days between two appearances |
-| `recurrence` | calendar recurrence (`'3 months'`, `'6 weeks'`, `'2 years'`) — instead of `period` |
+| `times` | the frequency per unit: `'2-3/week'`, `'3/week'`, `'1 per month'` |
+| `recurrence` | calendar recurrence (`'3 months'`, `'6 weeks'`, `'2 years'`) |
+| `days` | the days the tag is allowed on (the same rules as the slots) |
+| `required` | the tag is expected on every day its `days` allow |
 | `last` | the anchor of a recurrence; used only when the state has no last occurrence |
 | `priority` | tiebreaker (1..5, default 3) |
 | `allowSameDayRepetition` | default false: the tag does not take two slots on the same day |
 | `onMiss` | `skip` (default) or `shift`: what to do when the tag lost its slot |
+
+Exactly one of `period`, `times` and `recurrence` — the frequency of the tag. `times` is the friendly
+form: `'3/week'` becomes the minimum interval of 2 days (so that a tag with its own days can appear on
+every one of them), and the balance strategy pulls the real frequency to the middle of the range.
+
+A tag with `required` is expected on its days: it competes with the other tags by priority, and when it
+loses, the `onMiss` policy decides (for a required tag the default is `shift`).
+
+### Compatibility rules
+
+```php
+'rules' => [
+    ['mutex'    => ['SPORT-тренер', 'SPORT-бег']],   // not more than one of the group per day
+    ['together' => ['VIP-поздравление', 'MENU-торт']], // they belong to the same day
+],
+```
+
+A `mutex` conflict is resolved by the priority: the tag with the higher priority stays (a required tag
+wins first), the others drop out of that day and do not count as used. A `together` pair where only one
+of them made it into the day is reported.
 
 Capacity rule: for each slot, sum(1/period) across all eligible tags should stay ≤ 1.0
 Run the scheduler and check "АНАЛИЗ ЁМКОСТИ СЛОТОВ" to detect overloaded slots.

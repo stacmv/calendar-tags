@@ -15,9 +15,10 @@ calendar-tags/
 ├── src/                     # the classes
 │   ├── Config.php           # loading, normalization and validation of the config
 │   ├── SlotSpec.php         # slot: actions, days, time
-│   ├── TagSpec.php          # tag: period | recurrence, priority, onMiss
-│   ├── SlotDays.php         # the rule engine of the days (daily/weekday/monthday/nth/every/dates/except/dynamic)
+│   ├── TagSpec.php          # tag: period | times | recurrence, days, required, onMiss
+│   ├── DayRules.php         # the rule engine of the days (daily/weekday/monthday/nth/every/dates/except/dynamic)
 │   ├── SlotTime.php         # time windows of a slot ('10:00-12:00, 20:00-21:00' or the whole day)
+│   ├── CompatibilityRules.php # mutex / together between the tags
 │   ├── Recurrence.php       # calendar recurrence ('3 months', '6 weeks', '2 years')
 │   ├── Scheduler.php        # the scheduling algorithm
 │   ├── PeriodMath.php       # the length of a period — the single place to change the shift math
@@ -54,16 +55,23 @@ The configuration is a PHP file that returns an array:
     ['EDU' => ['tags' => [
         ['code' => 'EDU-BOOK-AI', 'period' => 6, 'priority' => 5],
         ['code' => 'EVT-TRIP', 'recurrence' => '3 months', 'last' => '2026-08-14', 'onMiss' => 'shift'],
+        ['code' => 'SPORT-тренер', 'times' => '3/week',
+         'days' => [['weekday' => ['Пн','Ср','Пт']]], 'required' => true],
     ]]],
+],
+'rules' => [
+    ['mutex' => ['SPORT-тренер', 'SPORT-бег']],
 ],
 ```
 
-- A tag is defined **either** by `period` (minimum days between appearances) **or** by `recurrence` (calendar recurrence).
-- `days` says when the slot exists: `daily`, `weekdays`, `['weekday' => [...]]`, `['monthday' => [5,20]]`,
-  `['nth' => ['nth' => 1, 'weekday' => ['Sat','Sun'], 'in' => 'month']]`,
-  `['every' => ['every' => 2, 'unit' => 'weeks', 'from' => <rule>]]`, `['dates' => [...]]`,
-  `['except' => <rule>]`, `['dynamic' => callable|['cmd' => ...]]`.
-- `time` is a display detail (the dashboard widget), it does not affect the ICS (all events are all-day).
+- A tag is defined **exactly one** way: `period` (minimum days between appearances), `times`
+  (`'2-3/week'`) or `recurrence` (`'3 months'`).
+- `days` says when the tag is allowed on (the same rules as the slots); `required` — the tag is
+  expected on every day its rules allow.
+- `days` of a slot says when the slot exists; `time` is a display detail (the dashboard widget), it
+  does not affect the ICS (all events are all-day).
+- `rules` holds the compatibility rules: `mutex` (not more than one of the group per day, the
+  conflict is resolved by the priority) and `together` (the tags belong to the same day).
 - The name of a tag is not stored — the code is the identity.
 
 ## Running the Code
