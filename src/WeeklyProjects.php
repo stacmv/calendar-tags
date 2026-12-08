@@ -31,8 +31,9 @@ class WeeklyProjects
     /**
      * The plan file of the week.
      *
-     * The file is usually named '<week>.md', but the plugin of the vault adds
-     * the counters to the name ('49 (63 из 81 = 78%).md') — both are found.
+     * The file is named after the week: '<week>.md'. The plugin of the vault
+     * adds the counters to the name ('49 (63 из 81 = 78%).md') — both are
+     * found, and nothing else (a file like '50орр.md' is not a plan).
      */
     public static function planFile(string $planDir, ?int $week = null): string
     {
@@ -44,9 +45,13 @@ class WeeklyProjects
             return $plain;
         }
 
-        $matches = glob($dir . DIRECTORY_SEPARATOR . $week . '*.md');
+        foreach ((array)glob($dir . DIRECTORY_SEPARATOR . $week . '*.md') as $match) {
+            if (preg_match('/^' . $week . '(\s*\(.*\))?\.md$/u', basename($match))) {
+                return $match;
+            }
+        }
 
-        return !empty($matches) ? $matches[0] : $plain;
+        return $plain;
     }
 
     /**
