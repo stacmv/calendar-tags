@@ -454,7 +454,23 @@ class DayRules
      */
     private function evaluateRules(DateTimeInterface $date, bool $skipDynamic = false): array
     {
-        $allow = false;
+        // A rule set without positive rules (only exclusions) means "every
+        // day except those"; a rule set with only dynamic rules leaves the
+        // decision to them.
+        $hasPositive = false;
+        $hasDynamic = false;
+        foreach ($this->rules as $rule) {
+            if ($rule['kind'] === 'except') {
+                continue;
+            }
+            if ($rule['kind'] === 'dynamic') {
+                $hasDynamic = true;
+                continue;
+            }
+            $hasPositive = true;
+        }
+
+        $allow = !$hasPositive && !$hasDynamic;
         $disallow = false;
         $actions = null;
 

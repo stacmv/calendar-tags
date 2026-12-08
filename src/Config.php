@@ -337,8 +337,11 @@ class Config
 
         $unitDays = ['day' => 1, 'week' => 7, 'month' => 30, 'year' => 365][$unit];
 
-        // The strict limit: not more often than the top of the range.
-        $period = (int)ceil($unitDays / $high);
+        // The minimum interval between two appearances. The rounding is down:
+        // a tag with its own days (Mon, Wed, Fri) must be able to appear on
+        // every one of them, and the gaps between such days are shorter than
+        // the average one.
+        $period = max(1, (int)floor($unitDays / $high));
         // The target: the middle of the range (what the balance aims at).
         $target = $unitDays / (($low + $high) / 2);
 

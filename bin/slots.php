@@ -22,6 +22,7 @@ require_once __DIR__ . '/../src/DayRules.php';
 require_once __DIR__ . '/../src/TagSpec.php';
 require_once __DIR__ . '/../src/SlotSpec.php';
 require_once __DIR__ . '/../src/Config.php';
+require_once __DIR__ . '/../src/CompatibilityRules.php';
 require_once __DIR__ . '/../src/History.php';
 require_once __DIR__ . '/../src/Output.php';
 

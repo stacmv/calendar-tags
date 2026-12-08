@@ -47,6 +47,8 @@ class Scheduler
 
     private int $seed = 0;
 
+    private ?string $windowStart = null;
+
     public function __construct(Config $config, ?History $history = null, array $tags = [], array $notes = [])
     {
         $this->config = $config;
@@ -79,6 +81,7 @@ class Scheduler
         $windowStart = $start->format('Y-m-d');
         $windowEnd = $end->format('Y-m-d');
         $today = date('Y-m-d');
+        $this->windowStart = $windowStart;
 
         $this->seedLastUsed($windowStart);
         $this->computeRecurrences($windowStart, $windowEnd);
@@ -88,6 +91,7 @@ class Scheduler
             $dateStr = $cursor->format('Y-m-d');
             $assignment = $this->assignDay($cursor);
             $assignment = $this->applyCompatibility($cursor, $assignment);
+            $assignment = $this->handleRequired($cursor, $assignment);
             $this->schedule[$dateStr] = $assignment;
             $this->applyAssignment($dateStr, $assignment);
             $cursor = $cursor->modify('+1 day');
@@ -96,6 +100,69 @@ class Scheduler
         $this->handleMissedTags($windowStart, $windowEnd, $today);
 
         return $this->schedule;
+    }
+
+    /**
+     * The tags that are expected on this day but did not get a slot.
+     *
+     * The repair happens right away, so that the next days see the correct
+     * last usage of the tags.
+     *
+     * @param array<string, TagSpec|null> $assignment
+     * @return array<string, TagSpec|null>
+     * @throws RuntimeException
+     */
+    private function handleRequired(DateTimeImmutable $date, array $assignment): array
+    {
+        $dateStr = $date->format('Y-m-d');
+
+        foreach ($this->tags as $code => $tag) {
+            if (!$tag->required || $tag->hasRecurrence()) {
+                continue;
+            }
+            if (!$tag->isAllowedOn($date)) {
+                continue;
+            }
+            if ($this->isPlacedIn($assignment, $code)) {
+                continue;
+            }
+
+            if ($tag->onMiss === TagSpec::ON_MISS_SKIP) {
+                $this->notes[] = "{$code}: пропущен {$dateStr} (required, onMiss=skip)";
+                continue;
+            }
+
+            // Raise the priority and rebuild the day.
+            $boosted = clone $tag;
+            $boosted->priority = 999;
+
+            $reassigned = $this->assignDay($date, $boosted);
+            $reassigned = $this->applyCompatibility($date, $reassigned);
+            $this->applyAssignment($dateStr, $reassigned, $assignment);
+            $assignment = $reassigned;
+
+            if (!$this->isPlacedIn($assignment, $code)) {
+                throw new RuntimeException(
+                    "Не удалось разместить обязательный тег '{$code}' ({$dateStr}): "
+                    . "в этот день нет свободного слота для действия '{$tag->action}'. "
+                    . "Исправьте конфигурацию (слот, дни, действия)."
+                );
+            }
+
+            $this->notes[] = "{$code}: {$dateStr} — приоритет повышен, слот занят";
+        }
+
+        return $assignment;
+    }
+
+    private function isPlacedIn(array $assignment, string $code): bool
+    {
+        foreach ($assignment as $tag) {
+            if ($tag !== null && $tag->code === $code) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -140,7 +207,9 @@ class Scheduler
                 $this->notes[] = "{$code}: вытеснен из дня по правилу совместимости (mutex) — '{$winner}'";
             }
 
-            $assignment = $this->assignDay($date, null, $banned);
+            $reassigned = $this->assignDay($date, null, $banned);
+            $this->applyAssignment($date->format('Y-m-d'), $reassigned, $assignment);
+            $assignment = $reassigned;
         }
 
         $placed = array_keys($this->placements($assignment));
@@ -464,9 +533,29 @@ class Scheduler
 
     /**
      * Remember the placement of a day.
+     *
+     * @param array<string, TagSpec|null> $assignment
+     * @param array<string, TagSpec|null> $previous the assignment that is replaced
      */
-    private function applyAssignment(string $dateStr, array $assignment): void
+    private function applyAssignment(string $dateStr, array $assignment, array $previous = []): void
     {
+        $placed = [];
+        foreach ($assignment as $tag) {
+            if ($tag !== null) {
+                $placed[] = $tag->code;
+            }
+        }
+
+        // A tag that was replaced does not count as used any more.
+        foreach ($previous as $tag) {
+            if ($tag === null) {
+                continue;
+            }
+            if (!in_array($tag->code, $placed, true)) {
+                $this->restoreLastUsed($tag->code);
+            }
+        }
+
         foreach ($assignment as $slot => $tag) {
             if ($tag === null) {
                 continue;
@@ -477,6 +566,18 @@ class Scheduler
                 $this->firstSlots[$tag->code] = $slot;
             }
         }
+    }
+
+    /**
+     * The last usage of a tag before the current period (the state).
+     */
+    private function restoreLastUsed(string $code): void
+    {
+        $last = null;
+        if ($this->history !== null && $this->windowStart !== null) {
+            $last = $this->history->lastUsedBefore($code, $this->windowStart);
+        }
+        $this->lastUsed[$code] = $last;
     }
 
     /**
@@ -519,30 +620,6 @@ class Scheduler
             if (!$tag->required) {
                 continue;
             }
-
-            // The days the tag was expected on and did not get.
-            $missed = [];
-            $cursor = new DateTimeImmutable($windowStart);
-            while ($cursor->format('Y-m-d') <= $windowEnd) {
-                $dateStr = $cursor->format('Y-m-d');
-                if ($tag->isAllowedOn($cursor) && !$this->isPlaced($dateStr, $code)) {
-                    $missed[] = $dateStr;
-                }
-                $cursor = $cursor->modify('+1 day');
-            }
-
-            if (empty($missed)) {
-                continue;
-            }
-
-            $dueDate = $missed[0];
-
-            if ($tag->onMiss === TagSpec::ON_MISS_SKIP) {
-                $this->notes[] = "{$code}: пропущен {$dueDate} (required, onMiss=skip)";
-                continue;
-            }
-
-            $this->shiftTag($tag, $dueDate, $windowStart, $windowEnd, $today);
         }
     }
 
@@ -576,10 +653,11 @@ class Scheduler
 
         $due = new DateTimeImmutable($dueDate);
         if ($dueDate >= $windowStart && $dueDate <= $windowEnd) {
+            $previous = $this->schedule[$dueDate] ?? [];
             $assignment = $this->assignDay($due, $boosted);
             $assignment = $this->applyCompatibility($due, $assignment);
             $this->schedule[$dueDate] = $assignment;
-            $this->applyAssignment($dueDate, $assignment);
+            $this->applyAssignment($dueDate, $assignment, $previous);
 
             if ($this->isPlaced($dueDate, $tag->code)) {
                 $this->notes[] = "{$tag->code}: срок {$dueDate} — приоритет повышен, слот занят";

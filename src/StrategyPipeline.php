@@ -54,6 +54,35 @@ class StrategyPipeline
     }
 
     /**
+     * How many times the tag could appear in the window with its current
+     * interval: the earliest allowed day, then the next one that is far
+     * enough from the previous one.
+     *
+     * @param array<int, string> $dates
+     */
+    public static function simulate(TagSpec $tag, array $dates): int
+    {
+        $count = 0;
+        $last = null;
+
+        foreach ($dates as $date) {
+            if (!$tag->isAllowedOn(new DateTimeImmutable($date))) {
+                continue;
+            }
+            if ($last !== null) {
+                $gap = (int)floor((strtotime($date) - strtotime($last)) / 86400);
+                if ($gap < $tag->interval()) {
+                    continue;
+                }
+            }
+            $count++;
+            $last = $date;
+        }
+
+        return $count;
+    }
+
+    /**
      * Build the context from the history: how often each tag was scheduled
      * inside the lookback window.
      */
@@ -99,9 +128,17 @@ class StrategyPipeline
             }
 
             $context->matchingDays[$code] = $matching;
-            $expected = $matching / $tag->targetPeriod;
-            $context->expected[$code] = $expected;
-            $context->actionDemand[$tag->action] = ($context->actionDemand[$tag->action] ?? 0) + $expected;
+
+            // How many times the tag could appear with its current interval
+            // (the days it is allowed on limit the frequency).
+            $achievable = self::simulate($tag, $windowDates);
+
+            // The desired number: the target frequency, but not more than the
+            // days of the tag allow.
+            $desired = min(count($windowDates) / $tag->targetPeriod, $achievable);
+
+            $context->expected[$code] = $desired;
+            $context->actionDemand[$tag->action] = ($context->actionDemand[$tag->action] ?? 0) + $desired;
         }
 
         // How many slot-days the actions had inside the window.

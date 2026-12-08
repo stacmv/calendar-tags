@@ -170,11 +170,19 @@ class Output
         }
 
         $actionDemand = [];
+        $dates = array_keys($schedule);
         foreach ($config->tags as $code => $tag) {
-            if ($tag->period === null || $tag->period < 1) {
+            if ($tag->hasRecurrence() || $tag->targetPeriod <= 0) {
                 continue;
             }
-            $actionDemand[$tag->action] = ($actionDemand[$tag->action] ?? 0) + count($schedule) / $tag->period;
+            // Only the days the tag is allowed on count.
+            $matching = 0;
+            foreach ($dates as $date) {
+                if ($tag->isAllowedOn(new DateTimeImmutable($date))) {
+                    $matching++;
+                }
+            }
+            $actionDemand[$tag->action] = ($actionDemand[$tag->action] ?? 0) + $matching / $tag->targetPeriod;
         }
 
         $headers = ['Слот', 'Действия', 'Дней', 'Спрос', 'Загрузка', 'Статус'];
