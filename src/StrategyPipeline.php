@@ -64,6 +64,15 @@ class StrategyPipeline
 
         $context = new HistoryContext($lookback, $from, $today);
 
+        // The days of the window — the tags with their own 'days' rules may
+        // only appear on some of them.
+        $windowDates = [];
+        $cursor = new DateTimeImmutable($from);
+        while ($cursor->format('Y-m-d') <= $today) {
+            $windowDates[] = $cursor->format('Y-m-d');
+            $cursor = $cursor->modify('+1 day');
+        }
+
         foreach ($history->planned as $date => $slots) {
             if ($date < $from || $date > $today) {
                 continue;
@@ -78,12 +87,21 @@ class StrategyPipeline
         }
 
         foreach ($config->tags as $code => $tag) {
-            if ($tag->period === null || $tag->period < 1) {
+            if ($tag->hasRecurrence() || $tag->targetPeriod <= 0) {
                 continue;
             }
-            $context->expected[$code] = $lookback / $tag->period;
-            $context->actionDemand[$tag->action] = ($context->actionDemand[$tag->action] ?? 0)
-                + $lookback / $tag->period;
+
+            $matching = 0;
+            foreach ($windowDates as $date) {
+                if ($tag->isAllowedOn(new DateTimeImmutable($date))) {
+                    $matching++;
+                }
+            }
+
+            $context->matchingDays[$code] = $matching;
+            $expected = $matching / $tag->targetPeriod;
+            $context->expected[$code] = $expected;
+            $context->actionDemand[$tag->action] = ($context->actionDemand[$tag->action] ?? 0) + $expected;
         }
 
         // How many slot-days the actions had inside the window.

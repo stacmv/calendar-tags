@@ -8,7 +8,7 @@
  *                 (the marking mechanism is planned for a later version)
  *   tags        — code => ['lastPlanned' => date, 'lastDone' => date|null, 'uses' => int]
  *   anchors     — code => date of the last event of a tag with a recurrence
- *   ruleAnchors — resolved anchors of 'every' rules (see SlotDays)
+ *   ruleAnchors — resolved anchors of 'every' rules (see DayRules)
  */
 class History implements AnchorStore
 {

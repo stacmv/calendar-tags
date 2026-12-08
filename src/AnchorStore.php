@@ -1,6 +1,6 @@
 <?php
 /**
- * Persistence of resolved rule anchors (see SlotDays).
+ * Persistence of resolved rule anchors (see DayRules).
  */
 interface AnchorStore
 {

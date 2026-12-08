@@ -3,7 +3,7 @@
  * The scheduler: distributes tags over the slots of every day.
  *
  * Day algorithm:
- *   1. the slots that exist on that day (see SlotDays);
+ *   1. the slots that exist on that day (see DayRules);
  *   2. the candidates: tags whose period has passed and tags with a
  *      recurrence whose date has come;
  *   3. the slots are processed from the most restrictive to the least
@@ -87,6 +87,7 @@ class Scheduler
         for ($i = 0; $i < $days; $i++) {
             $dateStr = $cursor->format('Y-m-d');
             $assignment = $this->assignDay($cursor);
+            $assignment = $this->applyCompatibility($cursor, $assignment);
             $this->schedule[$dateStr] = $assignment;
             $this->applyAssignment($dateStr, $assignment);
             $cursor = $cursor->modify('+1 day');
@@ -95,6 +96,120 @@ class Scheduler
         $this->handleMissedTags($windowStart, $windowEnd, $today);
 
         return $this->schedule;
+    }
+
+    /**
+     * Apply the compatibility rules to a day: a mutex conflict is resolved by
+     * the priority (the loser drops out of the day), a 'together' pair where
+     * only one of them made it in is reported.
+     *
+     * @param array<string, TagSpec|null> $assignment
+     * @return array<string, TagSpec|null>
+     */
+    private function applyCompatibility(DateTimeImmutable $date, array $assignment): array
+    {
+        $rules = $this->config->rules;
+        if ($rules->isEmpty()) {
+            return $assignment;
+        }
+
+        $banned = [];
+
+        for ($round = 0; $round < 5; $round++) {
+            $placements = $this->placements($assignment);
+            $conflict = null;
+
+            foreach ($rules->mutexGroups as $group) {
+                $inGroup = array_values(array_intersect($group, array_keys($placements)));
+                if (count($inGroup) > 1) {
+                    $conflict = $inGroup;
+                    break;
+                }
+            }
+
+            if ($conflict === null) {
+                break;
+            }
+
+            $winner = $this->pickMutexWinner($conflict, $placements);
+            foreach ($conflict as $code) {
+                if ($code === $winner) {
+                    continue;
+                }
+                $banned[] = $code;
+                $this->notes[] = "{$code}: вытеснен из дня по правилу совместимости (mutex) — '{$winner}'";
+            }
+
+            $assignment = $this->assignDay($date, null, $banned);
+        }
+
+        $placed = array_keys($this->placements($assignment));
+        foreach ($rules->togetherPairs as $pair) {
+            $hasA = in_array($pair[0], $placed, true);
+            $hasB = in_array($pair[1], $placed, true);
+            if ($hasA !== $hasB) {
+                $this->notes[] = "правило together: '{$pair[0]}' и '{$pair[1]}' должны попасть в один день";
+            }
+        }
+
+        return $assignment;
+    }
+
+    /**
+     * The codes placed in a day and the position of their slot (the order of
+     * the slots is the order of the processing: the most restrictive first).
+     *
+     * @param array<string, TagSpec|null> $assignment
+     * @return array<string, int>
+     */
+    private function placements(array $assignment): array
+    {
+        $result = [];
+        $position = 0;
+        foreach ($assignment as $tag) {
+            if ($tag !== null) {
+                $result[$tag->code] = $position;
+            }
+            $position++;
+        }
+
+        return $result;
+    }
+
+    /**
+     * The winner of a mutex conflict: a required tag first, then the priority,
+     * then the more restrictive slot.
+     *
+     * @param array<int, string> $codes
+     * @param array<string, int> $placements
+     */
+    private function pickMutexWinner(array $codes, array $placements): string
+    {
+        $best = null;
+        $bestRequired = false;
+        $bestPriority = -1;
+        $bestPosition = PHP_INT_MAX;
+
+        foreach ($codes as $code) {
+            $tag = $this->tags[$code] ?? null;
+            $required = $tag !== null && $tag->required;
+            $priority = $tag !== null ? $tag->priority : 0;
+            $position = $placements[$code] ?? PHP_INT_MAX;
+
+            if (
+                $best === null
+                || ($required && !$bestRequired)
+                || ($required === $bestRequired && $priority > $bestPriority)
+                || ($required === $bestRequired && $priority === $bestPriority && $position < $bestPosition)
+            ) {
+                $best = $code;
+                $bestRequired = $required;
+                $bestPriority = $priority;
+                $bestPosition = $position;
+            }
+        }
+
+        return (string)$best;
     }
 
     /**
@@ -186,9 +301,10 @@ class Scheduler
     /**
      * Distribute the tags over the slots of one day.
      *
+     * @param array<int, string> $banned codes that must not be used (mutex)
      * @return array<string, TagSpec|null>
      */
-    private function assignDay(DateTimeImmutable $date, ?TagSpec $boosted = null): array
+    private function assignDay(DateTimeImmutable $date, ?TagSpec $boosted = null, array $banned = []): array
     {
         $dateStr = $date->format('Y-m-d');
 
@@ -217,7 +333,7 @@ class Scheduler
 
             $chosen = null;
             foreach ($actions as $action) {
-                $candidates = $this->eligibleTags($action, $date, $usedToday, $boosted);
+                $candidates = $this->eligibleTags($action, $date, $usedToday, $boosted, $banned);
                 if (empty($candidates)) {
                     continue;
                 }
@@ -239,14 +355,24 @@ class Scheduler
     /**
      * Tags that may take a slot of the given action.
      *
+     * @param array<int, string> $banned codes that must not be used (mutex)
      * @return array<int, TagSpec>
      */
-    private function eligibleTags(string $action, DateTimeImmutable $date, array $usedToday, ?TagSpec $boosted = null): array
-    {
+    private function eligibleTags(
+        string $action,
+        DateTimeImmutable $date,
+        array $usedToday,
+        ?TagSpec $boosted = null,
+        array $banned = []
+    ): array {
         $dateStr = $date->format('Y-m-d');
         $result = [];
 
         foreach ($this->config->actions[$action] ?? [] as $code) {
+            if (in_array($code, $banned, true)) {
+                continue;
+            }
+
             $tag = $this->tags[$code] ?? null;
             if ($tag === null) {
                 continue;
@@ -256,6 +382,11 @@ class Scheduler
             }
 
             if (!$tag->allowSameDayRepetition && isset($usedToday[$code])) {
+                continue;
+            }
+
+            // The own days of the tag: it may only appear on them.
+            if (!$tag->isAllowedOn($date)) {
                 continue;
             }
 
@@ -274,7 +405,7 @@ class Scheduler
             }
 
             $days = (int)floor(($date->format('U') - strtotime($last)) / 86400);
-            if ($days >= $tag->period) {
+            if ($days >= $tag->interval()) {
                 $result[] = $tag;
             }
         }
@@ -349,38 +480,65 @@ class Scheduler
     }
 
     /**
-     * Tags with a recurrence that did not get a slot.
+     * Tags with a recurrence or marked as required that did not get a slot.
      *
      * @throws RuntimeException
      */
     private function handleMissedTags(string $windowStart, string $windowEnd, string $today): void
     {
         foreach ($this->tags as $code => $tag) {
-            if (!$tag->hasRecurrence()) {
-                continue;
-            }
-
-            $due = $this->dueDates[$code] ?? [];
-            if (empty($due)) {
-                continue;
-            }
-
-            $placed = false;
-            foreach ($due as $date) {
-                if (isset($this->schedule[$date]) && $this->isPlaced($date, $code)) {
-                    $placed = true;
-                    break;
+            if ($tag->hasRecurrence()) {
+                $due = $this->dueDates[$code] ?? [];
+                if (empty($due)) {
+                    continue;
                 }
-            }
 
-            if ($placed) {
+                $placed = false;
+                foreach ($due as $date) {
+                    if (isset($this->schedule[$date]) && $this->isPlaced($date, $code)) {
+                        $placed = true;
+                        break;
+                    }
+                }
+
+                if ($placed) {
+                    continue;
+                }
+
+                $dueDate = end($due);
+
+                if ($tag->onMiss === TagSpec::ON_MISS_SKIP) {
+                    $this->notes[] = "{$code}: срок {$dueDate} пропущен (onMiss=skip)";
+                    continue;
+                }
+
+                $this->shiftTag($tag, $dueDate, $windowStart, $windowEnd, $today);
                 continue;
             }
 
-            $dueDate = end($due);
+            if (!$tag->required) {
+                continue;
+            }
+
+            // The days the tag was expected on and did not get.
+            $missed = [];
+            $cursor = new DateTimeImmutable($windowStart);
+            while ($cursor->format('Y-m-d') <= $windowEnd) {
+                $dateStr = $cursor->format('Y-m-d');
+                if ($tag->isAllowedOn($cursor) && !$this->isPlaced($dateStr, $code)) {
+                    $missed[] = $dateStr;
+                }
+                $cursor = $cursor->modify('+1 day');
+            }
+
+            if (empty($missed)) {
+                continue;
+            }
+
+            $dueDate = $missed[0];
 
             if ($tag->onMiss === TagSpec::ON_MISS_SKIP) {
-                $this->notes[] = "{$code}: срок {$dueDate} пропущен (onMiss=skip)";
+                $this->notes[] = "{$code}: пропущен {$dueDate} (required, onMiss=skip)";
                 continue;
             }
 
@@ -419,6 +577,7 @@ class Scheduler
         $due = new DateTimeImmutable($dueDate);
         if ($dueDate >= $windowStart && $dueDate <= $windowEnd) {
             $assignment = $this->assignDay($due, $boosted);
+            $assignment = $this->applyCompatibility($due, $assignment);
             $this->schedule[$dueDate] = $assignment;
             $this->applyAssignment($dueDate, $assignment);
 
@@ -457,6 +616,9 @@ class Scheduler
                     }
                     $actions = ($decision === true) ? $spec->actions : $decision;
                     if (!in_array($tag->action, $actions, true)) {
+                        continue;
+                    }
+                    if (!$tag->isAllowedOn($cursor)) {
                         continue;
                     }
                     $assignment[$name] = $tag;

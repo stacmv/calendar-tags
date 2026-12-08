@@ -51,11 +51,15 @@ class Config
     /** @var array<int, string> */
     public array $strategies = ['balancePeriods'];
 
+    /** Compatibility rules between the tags. */
+    public CompatibilityRules $rules;
+
     public string $root;
 
     private function __construct(string $root)
     {
         $this->root = $root;
+        $this->rules = new CompatibilityRules();
     }
 
     /**
@@ -79,6 +83,13 @@ class Config
         $config->parseSlots($data);
         $config->parseActions($data);
         $config->parseMisc($data);
+
+        if (isset($data['rules'])) {
+            if (!is_array($data['rules'])) {
+                throw new RuntimeException("Раздел 'rules' должен быть списком правил");
+            }
+            $config->rules = CompatibilityRules::parse($data['rules'], $config->tags);
+        }
 
         return $config;
     }
@@ -121,7 +132,7 @@ class Config
                 throw new RuntimeException("Слот '{$name}': список 'actions' пуст");
             }
 
-            $days = SlotDays::fromSpec($spec['days'] ?? null, $reference ?: date('Y-m-d'));
+            $days = DayRules::fromSpec($spec['days'] ?? null, $reference ?: date('Y-m-d'));
             $days->setSlotName($name);
 
             $this->slots[$name] = new SlotSpec($name, $actions, $days, SlotTime::parse($spec['time'] ?? null));
@@ -202,23 +213,41 @@ class Config
         }
 
         $hasPeriod = isset($tagDef['period']);
+        $hasTimes = isset($tagDef['times']);
         $hasRecurrence = isset($tagDef['recurrence']);
 
-        if ($hasPeriod && $hasRecurrence) {
-            throw new RuntimeException("Тег '{$code}': заданы и 'period', и 'recurrence' — нужно что-то одно");
+        $given = array_filter([
+            'period'     => $hasPeriod,
+            'times'      => $hasTimes,
+            'recurrence' => $hasRecurrence,
+        ]);
+
+        if (count($given) > 1) {
+            throw new RuntimeException(
+                "Тег '{$code}': заданы " . implode(' и ', array_keys($given))
+                . ' — нужен ровно один способ задать частоту'
+            );
         }
-        if (!$hasPeriod && !$hasRecurrence) {
-            throw new RuntimeException("Тег '{$code}': не задан ни 'period', ни 'recurrence'");
+        if (empty($given)) {
+            throw new RuntimeException(
+                "Тег '{$code}': не задан ни 'period', ни 'times', ни 'recurrence'"
+            );
         }
 
         $period = null;
         $recurrence = null;
+        $fromTimes = false;
+        $targetPeriod = 0.0;
 
         if ($hasPeriod) {
             if (!is_numeric($tagDef['period']) || (int)$tagDef['period'] < 1) {
                 throw new RuntimeException("Тег '{$code}': 'period' должен быть положительным числом");
             }
             $period = (int)$tagDef['period'];
+            $targetPeriod = (float)$period;
+        } elseif ($hasTimes) {
+            [$period, $targetPeriod] = self::parseTimes($tagDef['times'], $code);
+            $fromTimes = true;
         } else {
             try {
                 $recurrence = Recurrence::parse($tagDef['recurrence']);
@@ -244,12 +273,76 @@ class Config
             ? (bool)$tagDef['allowSameDayRepetition']
             : false;
 
-        $onMiss = isset($tagDef['onMiss']) ? (string)$tagDef['onMiss'] : TagSpec::ON_MISS_SKIP;
+        $required = isset($tagDef['required']) ? (bool)$tagDef['required'] : false;
+
+        $days = null;
+        if (isset($tagDef['days'])) {
+            $days = DayRules::fromSpec($tagDef['days'], $this->referenceDate());
+        }
+
+        $onMiss = isset($tagDef['onMiss']) ? (string)$tagDef['onMiss'] : null;
+        if ($onMiss === null) {
+            // A required tag is expected on its days: it is shifted to the
+            // nearest suitable slot instead of being dropped silently.
+            $onMiss = $required ? TagSpec::ON_MISS_SHIFT : TagSpec::ON_MISS_SKIP;
+        }
         if (!in_array($onMiss, [TagSpec::ON_MISS_SKIP, TagSpec::ON_MISS_SHIFT], true)) {
             throw new RuntimeException("Тег '{$code}': 'onMiss' должен быть 'skip' или 'shift'");
         }
 
-        return new TagSpec($code, $action, $period, $recurrence, $last, $priority, $sameDay, $onMiss);
+        return new TagSpec(
+            $code,
+            $action,
+            $period,
+            $recurrence,
+            $last,
+            $priority,
+            $sameDay,
+            $onMiss,
+            $days,
+            $required,
+            $fromTimes,
+            $targetPeriod
+        );
+    }
+
+    /**
+     * Parse a frequency: '2-3/week', '3/week', '1 per month'.
+     *
+     * @param mixed $spec
+     * @return array{0: int, 1: float} the period (the strict limit) and the
+     *                               target period (the middle of the range)
+     * @throws RuntimeException
+     */
+    private static function parseTimes($spec, string $code): array
+    {
+        $text = trim((string)$spec);
+
+        if (!preg_match('/^(\d+)(?:\s*-\s*(\d+))?\s*(?:\/|per\s+)(day|week|month|year)s?$/iu', $text, $m)) {
+            throw new RuntimeException(
+                "Тег '{$code}': некорректная частота '{$text}' (ожидается '2-3/week', '3/week', '1 per month')"
+            );
+        }
+
+        $low = (int)$m[1];
+        $high = isset($m[2]) && $m[2] !== '' ? (int)$m[2] : $low;
+        $unit = strtolower($m[3]);
+
+        if ($low < 1 || $high < 1) {
+            throw new RuntimeException("Тег '{$code}': частота '{$text}' должна быть положительной");
+        }
+        if ($high < $low) {
+            [$low, $high] = [$high, $low];
+        }
+
+        $unitDays = ['day' => 1, 'week' => 7, 'month' => 30, 'year' => 365][$unit];
+
+        // The strict limit: not more often than the top of the range.
+        $period = (int)ceil($unitDays / $high);
+        // The target: the middle of the range (what the balance aims at).
+        $target = $unitDays / (($low + $high) / 2);
+
+        return [$period, $target];
     }
 
     /**

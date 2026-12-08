@@ -18,6 +18,9 @@ class HistoryContext
     /** @var array<string, float> tag code => expected number of appearances */
     public array $expected = [];
 
+    /** @var array<string, int> tag code => the days of the window the tag is allowed on */
+    public array $matchingDays = [];
+
     /** Number of planned days inside the window (0 — the history is empty). */
     public int $plannedDays = 0;
 

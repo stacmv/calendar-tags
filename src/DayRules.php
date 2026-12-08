@@ -24,7 +24,7 @@
  * (config 'anchor', today when not set). The resolved anchor is stored in the
  * state (AnchorStore) so it does not drift between runs.
  */
-class SlotDays
+class DayRules
 {
     /** Rule matched and allows the slot. */
     const ALLOW = true;
@@ -438,6 +438,15 @@ class SlotDays
         }
         $result = $this->cache[$key];
         return $result['allow'] && !$result['disallow'];
+    }
+
+    /**
+     * Is the date allowed by the rules? (the same as matches(), but phrased
+     * for the filters of the tags)
+     */
+    public function allows(DateTimeInterface $date): bool
+    {
+        return $this->matches($date);
     }
 
     /**

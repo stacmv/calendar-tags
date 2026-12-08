@@ -24,7 +24,7 @@ class BalancePeriodsStrategy implements HistoryStrategy
         }
 
         foreach ($tags as $code => $tag) {
-            if ($tag->hasRecurrence() || $tag->period === null) {
+            if ($tag->hasRecurrence()) {
                 continue;
             }
 
@@ -42,21 +42,24 @@ class BalancePeriodsStrategy implements HistoryStrategy
                 continue;
             }
 
-            $newPeriod = max(1, (int)round($tag->period * $factor));
+            // A tag with 'times' must not become more frequent than its range
+            // allows — its period is the strict limit.
+            $minimum = $tag->fromTimes ? (int)$tag->period : 1;
+            $newPeriod = max($minimum, (int)round($tag->effectivePeriod * $factor));
 
-            if ($newPeriod !== $tag->period) {
+            if ($newPeriod !== $tag->effectivePeriod) {
                 $notes[] = sprintf(
                     '%s: %d раз за %d дн. (ожидалось %s) → period %d → %d',
                     $code,
                     $actual,
                     $context->lookbackDays,
                     rtrim(rtrim(number_format($expected, 1), '0'), '.'),
-                    $tag->period,
+                    $tag->effectivePeriod,
                     $newPeriod
                 );
 
                 $tag = clone $tag;
-                $tag->period = $newPeriod;
+                $tag->effectivePeriod = $newPeriod;
             }
 
             $tags[$code] = $tag;

@@ -43,7 +43,7 @@ if (!function_exists('mb_strwidth')) {
 require_once __DIR__ . '/src/AnchorStore.php';
 require_once __DIR__ . '/src/Recurrence.php';
 require_once __DIR__ . '/src/SlotTime.php';
-require_once __DIR__ . '/src/SlotDays.php';
+require_once __DIR__ . '/src/DayRules.php';
 require_once __DIR__ . '/src/TagSpec.php';
 require_once __DIR__ . '/src/SlotSpec.php';
 require_once __DIR__ . '/src/Config.php';
