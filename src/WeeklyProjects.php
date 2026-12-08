@@ -141,6 +141,9 @@ class WeeklyProjects
     /**
      * The tags of the busiest projects.
      *
+     * The projects with the same number of tasks as the last one of the top
+     * are included as well — the cut is not arbitrary.
+     *
      * @param array<string, int> $counts project => the number of the tasks
      * @param array<int, array{period: int, priority: int}> $profile the profile by the rank
      * @return array<int, array> the tag definitions
@@ -154,12 +157,29 @@ class WeeklyProjects
         $profile = $profile ?: self::DEFAULT_PROFILE;
 
         arsort($counts);
-        $counts = array_slice($counts, 0, max(1, $top), true);
+
+        // The top N and everything tied with the last one of it.
+        $selected = [];
+        $limit = null;
+        foreach ($counts as $project => $count) {
+            if ($limit === null) {
+                $selected[$project] = $count;
+                if (count($selected) >= max(1, $top)) {
+                    $limit = (int)$count;
+                }
+                continue;
+            }
+            if ((int)$count === $limit) {
+                $selected[$project] = $count;
+                continue;
+            }
+            break;
+        }
 
         $tags = [];
         $rank = 0;
 
-        foreach ($counts as $project => $count) {
+        foreach ($selected as $project => $count) {
             $rank++;
             $spec = $profile[min($rank, count($profile)) - 1] ?? ['period' => 7, 'priority' => 3];
             $tags[] = [
